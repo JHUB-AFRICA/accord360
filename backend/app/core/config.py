@@ -4,6 +4,12 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+
+# Shared Drive parent for all agreement records. It is intentionally a
+# versioned application constant: each agreement receives a child folder for
+# its draft, signed scan and progress-report Sheet.
+AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID = "13APsg3_UyNX8c0qbkf99IEpfGW16hVMr"
+
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -107,6 +113,12 @@ class Settings:
     def storage_enabled(self) -> bool:
         # Keep tests isolated from the deployed object store unless explicitly enabled.
         return self.object_storage_enabled and self.environment != "test"
+
+    @property
+    def signed_documents_use_google_drive(self) -> bool:
+        # Tests use explicit fakes; development and production always store
+        # agreement documents in the application's Shared Drive hierarchy.
+        return self.environment != "test"
 
     def validate(self) -> None:
         if self.is_production and self.secret_key.startswith("dev-secret"):

@@ -31,7 +31,7 @@ from ...access import (
     ensure_can_view_agreement,
 )
 from ...deps import audit
-from ...core.config import settings
+from ...core.config import AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID, settings
 from ...timeutils import utc_now
 from .models import Agreement, AgreementDrivePermission, AgreementVersion, ProgressSubmission, ProgressUpdate, ProgressWorkspace
 from app.integrations import google_drive
@@ -749,8 +749,23 @@ def create_agreement(db: Session, user: User, payload: AgreementCreate, request:
     # AgreementVersion is created here — drafting-stage content lives only in
     # the live Google Doc; Accord 360 stores just the access grants below.
     doc_id: str | None = None
+    created_documents_folder_id: str | None = None
     try:
-        doc_id = google_drive.copy_template(template.master_doc_id, name=f"{payload.title} — {partner.name}")
+        # A new agreement keeps its live draft, signed scan and eventual
+        # progress Sheet together. Older agreements remain compatible: their
+        # folder is created lazily on the first later document operation.
+        documents_folder_id = agreement.signed_documents_folder_id
+        if settings.signed_documents_use_google_drive and not documents_folder_id:
+            documents_folder_id = google_drive.create_folder(
+                _signed_documents_folder_name(agreement), AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID,
+            )
+            agreement.signed_documents_folder_id = documents_folder_id
+            created_documents_folder_id = documents_folder_id
+        doc_id = google_drive.copy_template(
+            template.master_doc_id,
+            name=f"{payload.title} — {partner.name}",
+            parent_id=documents_folder_id,
+        )
         agreement.template_copy_doc_id = doc_id
         agreement.template_copy_url = google_drive.doc_url(doc_id)
         reconcile_drive_access(db, agreement, target_status="draft_generated")
@@ -761,6 +776,11 @@ def create_agreement(db: Session, user: User, payload: AgreementCreate, request:
             except DriveError:
                 # Preserve the original error; the cleanup failure is logged
                 # by the wrapper so an operator can remove the orphaned copy.
+                pass
+        if created_documents_folder_id:
+            try:
+                google_drive.trash_file(created_documents_folder_id)
+            except DriveError:
                 pass
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -955,6 +975,7 @@ def add_agreement_version(
     original_filename: str | None = None,
     content_type: str | None = None,
     file_size: int | None = None,
+    storage_provider: str = "local",
 ) -> AgreementVersion:
     """Create a new AgreementVersion, enforcing the two Section 2.6 invariants:
 
@@ -977,6 +998,7 @@ def add_agreement_version(
         original_filename=original_filename,
         content_type=content_type,
         file_size=file_size,
+        storage_provider=storage_provider,
         uploaded_by_id=uploaded_by.id,
         status_at_time=agreement.status,
         is_final=is_final,
@@ -1038,24 +1060,64 @@ def upload_final_signed_document(
     if supplied_type and supplied_type not in {expected_type, "application/octet-stream", "binary/octet-stream"}:
         raise HTTPException(status_code=400, detail="The uploaded file type does not match its extension")
 
+    storage_provider = (
+        "google_drive" if settings.signed_documents_use_google_drive
+        else "object_storage" if settings.storage_enabled
+        else "local"
+    )
     stored_name = f"agreement-versions/{uuid4().hex}{suffix}"
-    target = settings.upload_path / stored_name
+    target: Path | None = None
+    drive_file_id: str | None = None
+    created_drive_folder_id: str | None = None
+
+    def cleanup_uploaded_document() -> None:
+        try:
+            if storage_provider == "google_drive":
+                if drive_file_id:
+                    google_drive.trash_file(drive_file_id)
+                if created_drive_folder_id:
+                    google_drive.trash_file(created_drive_folder_id)
+            elif storage_provider == "object_storage":
+                storage.delete_file(stored_name)
+            elif target and target.exists():
+                target.unlink()
+        except Exception:
+            logger.warning(
+                "signed_agreement_upload_cleanup_failed agreement_id=%s storage_provider=%s",
+                agreement.id,
+                storage_provider,
+                exc_info=True,
+            )
+
     try:
-        if settings.storage_enabled:
+        if storage_provider == "google_drive":
+            folder_id = agreement.signed_documents_folder_id
+            if not folder_id:
+                folder_id = google_drive.create_folder(
+                    _signed_documents_folder_name(agreement), AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID,
+                )
+                agreement.signed_documents_folder_id = folder_id
+                created_drive_folder_id = folder_id
+            drive_file_id = google_drive.upload_binary_file(content, safe_original, folder_id, expected_type)
+            stored_name = drive_file_id
+        elif storage_provider == "object_storage":
             storage.upload_file(BytesIO(content), stored_name, expected_type)
         else:
+            target = settings.upload_path / stored_name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
     except Exception as exc:
         logger.exception(
-            "signed_agreement_upload_failed agreement_id=%s storage_key=%s "
-            "storage_enabled=%s content_type=%s file_size=%s",
+            "signed_agreement_upload_failed agreement_id=%s storage_provider=%s storage_key=%s "
+            "content_type=%s file_size=%s",
             agreement.id,
+            storage_provider,
             stored_name,
-            settings.storage_enabled,
             expected_type,
             len(content),
         )
+        cleanup_uploaded_document()
+        db.rollback()
         raise HTTPException(status_code=502, detail="Could not store the signed agreement file; please retry") from exc
 
     from_status = agreement.status
@@ -1063,26 +1125,15 @@ def upload_final_signed_document(
         add_agreement_version(
             db, agreement, file=stored_name, uploaded_by=user, is_final=True,
             original_filename=safe_original[:255], content_type=expected_type, file_size=len(content),
+            storage_provider=storage_provider,
         )
     except ValueError:
         db.rollback()
-        try:
-            if settings.storage_enabled:
-                storage.delete_file(stored_name)
-            elif target.exists():
-                target.unlink()
-        except Exception:
-            pass
+        cleanup_uploaded_document()
         raise HTTPException(status_code=409, detail="This agreement already has a final signed document")
     except SQLAlchemyError as exc:
         db.rollback()
-        try:
-            if settings.storage_enabled:
-                storage.delete_file(stored_name)
-            elif target.exists():
-                target.unlink()
-        except Exception:
-            pass
+        cleanup_uploaded_document()
         raise HTTPException(status_code=500, detail="The signed agreement could not be recorded") from exc
     agreement.status = "fully_executed"
     # This is the only runtime write site for expiry_alert_date. Renewal
@@ -1117,13 +1168,7 @@ def upload_final_signed_document(
         db.commit()
     except Exception as exc:
         db.rollback()
-        try:
-            if settings.storage_enabled:
-                storage.delete_file(stored_name)
-            elif target.exists():
-                target.unlink()
-        except Exception:
-            pass
+        cleanup_uploaded_document()
         raise HTTPException(status_code=500, detail="The signed agreement could not be recorded") from exc
     if agreement.template_copy_doc_id:
         # The executed Doc is read-only for everyone still on it. The signed
@@ -1145,6 +1190,22 @@ def upload_final_signed_document(
         provision_progress_workspace(db, agreement)
         db.commit()
     return get_agreement_detail(db, user, agreement.id)
+
+
+def _signed_documents_folder_name(agreement: Agreement) -> str:
+    """Return a readable, safe Drive folder name for one agreement.
+
+    The persisted Drive folder ID is authoritative; this label is only for
+    people browsing the Signed Agreements shared drive.
+    """
+    def clean(value: str, fallback: str) -> str:
+        value = re.sub(r"[\\/:*?\"<>|]+", "-", value)
+        value = re.sub(r"\s+", " ", value).strip(" .-")
+        return value or fallback
+
+    project_title = clean(agreement.title, "Untitled project")
+    researcher_name = clean(agreement.researcher.full_name if agreement.researcher else "", "Unknown researcher")
+    return f"AGR-{agreement.id} — {project_title} — {researcher_name}"[:240].rstrip(" .-")
 
 
 def export_signing_copy(db: Session, user: User, agreement_id: int, output_format: str) -> tuple[bytes, str, str]:
@@ -1229,7 +1290,18 @@ def provision_progress_workspace(db: Session, agreement: Agreement, *, retry: bo
         workspace.error = None
     try:
         name = f"Progress – Agreement {agreement.id} – {agreement.title}"[:240]
-        file_id = google_drive.copy_file(template.master_doc_id, name, expected_mime_type="application/vnd.google-apps.spreadsheet")
+        folder_id = agreement.signed_documents_folder_id
+        if settings.signed_documents_use_google_drive and not folder_id:
+            folder_id = google_drive.create_folder(
+                _signed_documents_folder_name(agreement), AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID,
+            )
+            agreement.signed_documents_folder_id = folder_id
+        file_id = google_drive.copy_file(
+            template.master_doc_id,
+            name,
+            expected_mime_type="application/vnd.google-apps.spreadsheet",
+            parent_id=folder_id,
+        )
         researcher = agreement.researcher or db.get(User, agreement.researcher_id)
         if not researcher or not researcher.is_active:
             raise DriveError("The agreement researcher is unavailable for Sheet access")

@@ -23,11 +23,11 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.core.config import Settings, settings
+from app.core.config import AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID, Settings, settings
 from app.core.security import create_access_token
 from app.db.session import SessionLocal
 from app.main import app
-from app.models import Agreement, AgreementVersion, Notification, Partner, User
+from app.models import Agreement, AgreementVersion, Notification, Partner, Template, User
 from app.modules.agreements.models import AgreementDrivePermission
 from app.modules.agreements import router as agreement_router
 from app.modules.agreements import service
@@ -149,7 +149,7 @@ def test_signed_agreement_storage_failure_is_logged_with_safe_context(monkeypatc
         assert error.detail == "Could not store the signed agreement file; please retry"
         assert "signed_agreement_upload_failed" in caplog.text
         assert f"agreement_id={agreement.id}" in caplog.text
-        assert "storage_enabled=True" in caplog.text
+        assert "storage_provider=object_storage" in caplog.text
         assert "storage unavailable" in caplog.text
         assert PDF.decode() not in caplog.text
 
@@ -191,7 +191,7 @@ def test_signing_stage_reconciliation_is_idempotent_read_only_and_preserves_inhe
         suffix = uuid4().hex[:8]
         researcher = _user(db, "researcher", suffix)
         linkages = _user(db, "linkages", suffix)
-        agreement = _agreement(db, researcher, "awaiting_signatures")
+        agreement = _agreement(db, researcher, "awaiting_signatures", title="Climate Study / Phase 1")
         db.commit()
 
         permissions = [
@@ -317,6 +317,7 @@ def test_valid_final_upload_persists_metadata_finalizes_once_and_notifies(filena
         assert finals[0].original_filename == filename
         assert finals[0].content_type == mime
         assert finals[0].file_size == len(content)
+        assert finals[0].storage_provider == "local"
         assert (settings.upload_path / finals[0].file).read_bytes() == content
         persisted = db.get(Agreement, agreement_id)
         assert persisted.expiry_alert_date < end_date
@@ -397,6 +398,83 @@ def test_storage_failure_does_not_falsely_complete_agreement(monkeypatch):
         assert db.query(AgreementVersion).filter(AgreementVersion.agreement_id == agreement_id).count() == 0
 
 
+def test_signed_upload_creates_and_reuses_agreement_google_drive_folder(monkeypatch):
+    with SessionLocal() as db:
+        suffix = uuid4().hex[:8]
+        researcher = _user(db, "researcher", suffix)
+        linkages = _user(db, "linkages", suffix)
+        agreement = _agreement(db, researcher, "awaiting_signatures", title="Climate Study / Phase 1")
+        agreement_id = agreement.id
+        db.commit()
+
+        calls: list[tuple] = []
+        monkeypatch.setattr(Settings, "signed_documents_use_google_drive", property(lambda _self: True))
+        monkeypatch.setattr(
+            service.google_drive,
+            "create_folder",
+            lambda name, parent_id: calls.append(("folder", name, parent_id)) or "agreement-folder-1",
+        )
+        monkeypatch.setattr(
+            service.google_drive,
+            "upload_binary_file",
+            lambda content, name, parent_id, content_type: calls.append(
+                ("upload", content, name, parent_id, content_type)
+            ) or "drive-file-1",
+        )
+
+        result = _upload(db, linkages, agreement_id, PDF, "Final Signed.pdf", PDF_MIME)
+
+        assert result.status == "fully_executed"
+        version = db.scalar(select(AgreementVersion).where(AgreementVersion.agreement_id == agreement_id))
+        persisted = db.get(Agreement, agreement_id)
+        assert version.file == "drive-file-1"
+        assert version.storage_provider == "google_drive"
+        assert persisted.signed_documents_folder_id == "agreement-folder-1"
+        assert calls == [
+            ("folder", f"AGR-{agreement_id} — Climate Study - Phase 1 — {researcher.full_name}", AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID),
+            ("upload", PDF, "Final Signed.pdf", "agreement-folder-1", PDF_MIME),
+        ]
+
+
+def test_progress_sheet_is_copied_into_the_agreement_documents_folder(monkeypatch):
+    with SessionLocal() as db:
+        suffix = uuid4().hex[:8]
+        researcher = _user(db, "researcher", suffix)
+        linkages = _user(db, "linkages", suffix)
+        agreement = _agreement(db, researcher, "fully_executed", title="Climate Study")
+        agreement.signed_documents_folder_id = "agreement-folder-1"
+        db.add(Template(
+            document_type="Progress Report",
+            master_doc_id="progress-template-1",
+            is_active=True,
+            uploaded_by_id=linkages.id,
+        ))
+        db.commit()
+
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            service.google_drive,
+            "copy_file",
+            lambda master_id, name, *, expected_mime_type=None, parent_id=None: calls.append(
+                (master_id, name, expected_mime_type, parent_id)
+            ) or "progress-sheet-1",
+        )
+        monkeypatch.setattr(service.google_drive, "grant_permission", lambda *_args, **_kwargs: "permission-1")
+
+        workspace = service.provision_progress_workspace(db, agreement)
+
+        assert workspace is not None
+        assert workspace.status == "ready"
+        assert calls == [
+            (
+                "progress-template-1",
+                f"Progress – Agreement {agreement.id} – Climate Study",
+                "application/vnd.google-apps.spreadsheet",
+                "agreement-folder-1",
+            )
+        ]
+
+
 def test_database_failure_cleans_up_new_local_file(monkeypatch):
     with SessionLocal() as db:
         suffix = uuid4().hex[:8]
@@ -473,6 +551,7 @@ def test_official_download_uses_object_storage_branch(monkeypatch):
             original_filename="object-backed.pdf",
             content_type=PDF_MIME,
             file_size=len(PDF),
+            storage_provider="object_storage",
             uploaded_by_id=linkages.id,
             status_at_time="awaiting_signatures",
             is_final=True,
@@ -489,6 +568,42 @@ def test_official_download_uses_object_storage_branch(monkeypatch):
     assert response.content == PDF
 
     monkeypatch.setattr(storage, "download_file", lambda key: (_ for _ in ()).throw(storage.StorageError("missing")))
+    response = client.get(url, headers=headers)
+    assert response.status_code == 404
+
+
+def test_official_download_uses_google_drive_branch(monkeypatch):
+    with SessionLocal() as db:
+        suffix = uuid4().hex[:8]
+        owner = _user(db, "researcher", suffix)
+        linkages = _user(db, "linkages", suffix)
+        agreement = _agreement(db, owner, "fully_executed")
+        version = AgreementVersion(
+            agreement_id=agreement.id,
+            file="drive-file-1",
+            original_filename="drive-backed.pdf",
+            content_type=PDF_MIME,
+            file_size=len(PDF),
+            storage_provider="google_drive",
+            uploaded_by_id=linkages.id,
+            status_at_time="awaiting_signatures",
+            is_final=True,
+        )
+        db.add(version)
+        db.commit()
+        headers = _headers(linkages)
+        url = f"/api/agreements/{agreement.id}/versions/{version.id}/download"
+
+    monkeypatch.setattr(service.google_drive, "download_binary_file", lambda file_id: PDF)
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.content == PDF
+
+    monkeypatch.setattr(
+        service.google_drive,
+        "download_binary_file",
+        lambda _file_id: (_ for _ in ()).throw(service.DriveError("missing")),
+    )
     response = client.get(url, headers=headers)
     assert response.status_code == 404
 

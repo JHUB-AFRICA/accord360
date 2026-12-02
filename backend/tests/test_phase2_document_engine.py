@@ -26,11 +26,13 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
+from app.core.config import AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID, Settings
 from app.core.security import hash_password
 from app.db.session import SessionLocal
 from app.main import app  # noqa: F401
 from app.models import Agreement, AgreementDrivePermission, FieldDefinition, Partner, User
 from app.modules.agreements.service import create_agreement, transition_agreement
+from app.modules.agreements import service as agreement_service
 from app.modules.agreements.schemas import AgreementCreate
 from app.modules.templates import service as template_service
 from app.modules.templates.schemas import TemplateCreate
@@ -71,7 +73,7 @@ def _mock_drive(monkeypatch):
 
     counter = {"n": 0}
 
-    def fake_copy_template(master_doc_id, name):
+    def fake_copy_template(master_doc_id, name, *, parent_id=None):
         counter["n"] += 1
         return f"copy-{counter['n']}"
 
@@ -115,6 +117,19 @@ def test_researcher_submission_copies_template_and_submit_routes_to_linkages_and
     suffix = uuid4().hex[:8]
     with SessionLocal() as db:
         _mock_drive(monkeypatch)
+        created_folders: list[tuple[str, str]] = []
+        copied_to: list[str | None] = []
+        monkeypatch.setattr(Settings, "signed_documents_use_google_drive", property(lambda _self: True))
+        monkeypatch.setattr(
+            agreement_service.google_drive,
+            "create_folder",
+            lambda name, parent_id: created_folders.append((name, parent_id)) or "agreement-folder-1",
+        )
+        monkeypatch.setattr(
+            agreement_service.google_drive,
+            "copy_template",
+            lambda master_doc_id, name, *, parent_id=None: copied_to.append(parent_id) or "copy-1",
+        )
         _definitions(db)
         researcher = _user(db, "researcher", suffix)
         linkages = _user(db, "linkages", f"{suffix}-l")
@@ -163,6 +178,9 @@ def test_researcher_submission_copies_template_and_submit_routes_to_linkages_and
         # AgreementVersion is created at this step.
         assert agreement.versions == []
         assert agreement.template_copy_url == "https://docs.google.com/document/d/copy-1/edit"
+        assert db.get(Agreement, agreement.id).signed_documents_folder_id == "agreement-folder-1"
+        assert copied_to == ["agreement-folder-1"]
+        assert created_folders[0][1] == AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID
 
         grants = db.scalars(
             select(AgreementDrivePermission).where(AgreementDrivePermission.agreement_id == agreement_id)

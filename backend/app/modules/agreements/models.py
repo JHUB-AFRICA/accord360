@@ -62,6 +62,9 @@ class Agreement(Base, TimestampMixin):
     approved_by_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     approved_doc_modified_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     template_copy_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Created under the application-wide agreement-documents Drive root; the
+    # ID, not the folder name, is authoritative.
+    signed_documents_folder_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     # Self-referencing renewal chain (spec Section 5/9's "First/Second Final
     # Signed Document"). Populating this on `expired -> renew` is explicitly
     # out of scope for the current brief — see its "Open items" section.
@@ -109,6 +112,9 @@ class AgreementVersion(Base):
     original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     content_type: Mapped[str | None] = mapped_column(String(127), nullable=True)
     file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # "google_drive", "object_storage", or "local". Existing rows are
+    # backfilled to object_storage by the migration.
+    storage_provider: Mapped[str] = mapped_column(String(30), default="local", nullable=False)
     uploaded_by_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     timestamp: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
     # Historical snapshot of Agreement.status at creation time — not a live join.

@@ -11,6 +11,8 @@ from ...core.config import settings
 from ...utils import storage
 from ...deps import get_current_user
 from ...deps import require_roles
+from app.integrations import google_drive
+from app.integrations.google_drive import DriveError
 from app.modules.users.models import User
 from .schemas import (
     AgreementCreate,
@@ -174,7 +176,18 @@ def download_version(
     filename = agreement.original_filename or Path(agreement.file).name
     filename = re.sub(r"[^A-Za-z0-9._ -]+", "-", Path(filename).name).strip() or "signed-agreement"
     media_type = agreement.content_type or "application/octet-stream"
-    if settings.storage_enabled:
+    if agreement.storage_provider == "google_drive":
+        try:
+            return Response(
+                content=google_drive.download_binary_file(agreement.file),
+                media_type=media_type,
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        except DriveError as exc:
+            raise HTTPException(status_code=404, detail="Agreement version file is unavailable") from exc
+    if agreement.storage_provider == "object_storage" or (
+        not agreement.storage_provider and settings.storage_enabled
+    ):
         try:
             return StreamingResponse(storage.download_file(agreement.file), media_type=media_type,
                                      headers={"Content-Disposition": f'attachment; filename="{filename}"'})

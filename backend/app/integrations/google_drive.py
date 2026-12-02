@@ -12,10 +12,12 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from io import BytesIO
 
 from app.core.config import settings
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+DRIVE_FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 # Seconds before a single Drive HTTP call gives up. The library default is 60,
 # which turned any stalled call into a minute-long page load.
 DRIVE_HTTP_TIMEOUT_SECONDS = 10
@@ -83,7 +85,7 @@ def service_account_email() -> str | None:
     return email.strip().lower() if email else None
 
 
-def copy_template(master_doc_id: str, name: str) -> str:
+def copy_template(master_doc_id: str, name: str, *, parent_id: str | None = None) -> str:
     """Copy the master template Doc, returning the new file's id.
 
     The master is never touched (files.copy never mutates the source).
@@ -101,8 +103,9 @@ def copy_template(master_doc_id: str, name: str) -> str:
         return settings.google_drive_demo_doc_id
     try:
         body = {"name": name}
-        if settings.google_drive_folder_id:
-            body["parents"] = [settings.google_drive_folder_id]
+        destination_id = parent_id or settings.google_drive_folder_id
+        if destination_id:
+            body["parents"] = [destination_id]
         response = _client().files().copy(fileId=master_doc_id, body=body, supportsAllDrives=True).execute()
     except Exception as exc:
         raise DriveError(f"Could not copy template {master_doc_id!r}: {exc}") from exc
@@ -113,7 +116,13 @@ def copy_template(master_doc_id: str, name: str) -> str:
     return file_id
 
 
-def copy_file(master_file_id: str, name: str, *, expected_mime_type: str | None = None) -> str:
+def copy_file(
+    master_file_id: str,
+    name: str,
+    *,
+    expected_mime_type: str | None = None,
+    parent_id: str | None = None,
+) -> str:
     """Copy a real Drive file without the demo-document shortcut."""
     if expected_mime_type:
         metadata = get_file_metadata(master_file_id)
@@ -121,8 +130,9 @@ def copy_file(master_file_id: str, name: str, *, expected_mime_type: str | None 
             raise DriveError(f"Google Drive file {master_file_id!r} is not an active {expected_mime_type} file")
     try:
         body = {"name": name}
-        if settings.google_drive_folder_id:
-            body["parents"] = [settings.google_drive_folder_id]
+        destination_id = parent_id or settings.google_drive_folder_id
+        if destination_id:
+            body["parents"] = [destination_id]
         response = _client().files().copy(fileId=master_file_id, body=body, supportsAllDrives=True).execute()
         file_id = response.get("id")
         if not file_id:
@@ -132,6 +142,53 @@ def copy_file(master_file_id: str, name: str, *, expected_mime_type: str | None 
         raise
     except Exception as exc:
         raise DriveError(f"Could not copy Google Drive file {master_file_id!r}: {exc}") from exc
+
+
+def create_folder(name: str, parent_id: str) -> str:
+    """Create a folder in a Shared Drive and return its immutable Drive ID."""
+    try:
+        response = _client().files().create(
+            body={"name": name, "mimeType": DRIVE_FOLDER_MIME_TYPE, "parents": [parent_id]},
+            supportsAllDrives=True,
+            fields="id",
+        ).execute()
+    except Exception as exc:
+        raise DriveError(f"Could not create signed-agreement folder in Google Drive: {exc}") from exc
+    folder_id = response.get("id")
+    if not folder_id:
+        raise DriveError("Drive did not return an id for the signed-agreement folder")
+    return folder_id
+
+
+def upload_binary_file(content: bytes, name: str, parent_id: str, content_type: str) -> str:
+    """Upload a PDF or DOCX unchanged to a Shared Drive folder."""
+    try:
+        from googleapiclient.http import MediaIoBaseUpload
+
+        media = MediaIoBaseUpload(BytesIO(content), mimetype=content_type, resumable=False)
+        response = _client().files().create(
+            body={"name": name, "parents": [parent_id]},
+            media_body=media,
+            supportsAllDrives=True,
+            fields="id",
+        ).execute()
+    except Exception as exc:
+        raise DriveError(f"Could not upload signed agreement to Google Drive: {exc}") from exc
+    file_id = response.get("id")
+    if not file_id:
+        raise DriveError("Drive did not return an id for the signed agreement")
+    return file_id
+
+
+def download_binary_file(file_id: str) -> bytes:
+    """Download an uploaded binary file by its immutable Drive ID."""
+    try:
+        payload = _client().files().get_media(fileId=file_id, supportsAllDrives=True).execute()
+    except Exception as exc:
+        raise DriveError(f"Could not download signed agreement from Google Drive: {exc}") from exc
+    if not isinstance(payload, (bytes, bytearray)) or not payload:
+        raise DriveError("Google Drive returned an empty signed agreement")
+    return bytes(payload)
 
 
 def restrict_sharing(doc_id: str) -> None:

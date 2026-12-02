@@ -24,6 +24,7 @@ export default function AgreementForm() {
   const [partners, setPartners] = useState(null);
   const [partnerName, setPartnerName] = useState("");
   const [partnerEmail, setPartnerEmail] = useState("");
+  const [projectTitle, setProjectTitle] = useState("");
   const [templates, setTemplates] = useState([]);
   const [documentType, setDocumentType] = useState("");
   const [error, setError] = useState("");
@@ -50,8 +51,8 @@ export default function AgreementForm() {
     setError("");
     const name = partnerName.trim();
     const email = partnerEmail.trim();
-    if (!name || !email || !documentType) return setError("Partner name, partner email and a template are all required.");
-    const title = `${documentType} — ${name}`;
+    const title = projectTitle.trim();
+    if (!name || !email || !title || !documentType) return setError("Project title, partner name, partner email and a template are all required.");
     setSubmitting(true);
     try {
       let partner = partners.find((item) => item.name.toLowerCase() === name.toLowerCase());
@@ -97,6 +98,10 @@ export default function AgreementForm() {
       />
       <form className="panel wizard-shell" onSubmit={submit}>
         <div className="form-grid">
+          <FormField label="Project title" required>
+            <input value={projectTitle} onChange={(event) => setProjectTitle(event.target.value)} maxLength="300" placeholder="e.g. Climate-resilient agriculture study" />
+            <small className="helper-note">This identifies the agreement and its signed-document folder.</small>
+          </FormField>
           <FormField label="Partner name" required>
             <input value={partnerName} onChange={(event) => setPartnerName(event.target.value)} list="known-partners" />
             <datalist id="known-partners">{partners.map((partner) => <option value={partner.name} key={partner.id} />)}</datalist>
