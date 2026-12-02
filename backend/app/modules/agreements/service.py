@@ -13,8 +13,9 @@ generation engine are Phase 2/3 work and are intentionally not built here.
 
 from __future__ import annotations
 
-from pathlib import Path
 from io import BytesIO
+import logging
+from pathlib import Path
 import re
 import zipfile
 from fastapi import HTTPException, Request
@@ -70,6 +71,8 @@ MAX_SIGNED_FILE_SIZE = 25 * 1024 * 1024
 PDF_MIME = "application/pdf"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 SIGNING_EXPORTS = {"pdf": (PDF_MIME, ".pdf"), "docx": (DOCX_MIME, ".docx")}
+
+logger = logging.getLogger("accord360.agreements")
 
 LOAD_OPTIONS = (
     selectinload(Agreement.partner),
@@ -1044,6 +1047,15 @@ def upload_final_signed_document(
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
     except Exception as exc:
+        logger.exception(
+            "signed_agreement_upload_failed agreement_id=%s storage_key=%s "
+            "storage_enabled=%s content_type=%s file_size=%s",
+            agreement.id,
+            stored_name,
+            settings.storage_enabled,
+            expected_type,
+            len(content),
+        )
         raise HTTPException(status_code=502, detail="Could not store the signed agreement file; please retry") from exc
 
     from_status = agreement.status

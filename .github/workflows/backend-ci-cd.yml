@@ -28,7 +28,6 @@ permissions:
   contents: read
 
 env:
-  IMAGE_NAME: jhubafrica/accord360-app
   RELEASE_VERSION: v1.0
 
 concurrency:
@@ -102,9 +101,11 @@ jobs:
           - app: backend
             context: ./backend
             dockerfile: ./backend/Dockerfile
+            image: jhubafrica/accord360-backend
           - app: frontend
             context: ./frontend
             dockerfile: ./frontend/Dockerfile
+            image: jhubafrica/accord360-frontend
 
     steps:
       - name: Check out repository
@@ -123,12 +124,11 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE_NAME }}
+          images: ${{ matrix.image }}
           tags: |
-            type=sha,format=long,prefix=${{ matrix.app }}-sha-
-            type=raw,value=${{ matrix.app }}-${{ env.RELEASE_VERSION }}
-            type=raw,value=${{ matrix.app }}-latest
-            type=raw,value=${{ env.RELEASE_VERSION }},enable=${{ matrix.app == 'backend' }}
+            type=sha,format=long,prefix=sha-
+            type=raw,value=${{ env.RELEASE_VERSION }}
+            type=raw,value=latest
 
       - name: Build and publish image
         uses: docker/build-push-action@v6

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import date, timedelta
 from io import BytesIO
@@ -121,6 +122,36 @@ def _upload(db, user, agreement_id: int, content: bytes, filename: str, mime: st
         None,
         content_type=mime,
     )
+
+
+def test_signed_agreement_storage_failure_is_logged_with_safe_context(monkeypatch, caplog):
+    with SessionLocal() as db:
+        suffix = uuid4().hex[:8]
+        researcher = _user(db, "researcher", suffix)
+        linkages = _user(db, "linkages", suffix)
+        agreement = _agreement(db, researcher, "awaiting_signatures")
+        db.commit()
+
+        monkeypatch.setattr(Settings, "storage_enabled", property(lambda _self: True))
+        monkeypatch.setattr(
+            storage,
+            "upload_file",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(storage.StorageError("storage unavailable")),
+        )
+        caplog.set_level(logging.ERROR, logger="accord360.agreements")
+
+        error = _http_error(
+            lambda: _upload(db, linkages, agreement.id, PDF, "signed.pdf", PDF_MIME),
+            502,
+            "Could not store",
+        )
+
+        assert error.detail == "Could not store the signed agreement file; please retry"
+        assert "signed_agreement_upload_failed" in caplog.text
+        assert f"agreement_id={agreement.id}" in caplog.text
+        assert "storage_enabled=True" in caplog.text
+        assert "storage unavailable" in caplog.text
+        assert PDF.decode() not in caplog.text
 
 
 def test_start_signing_checks_approval_snapshot_and_preserves_status_on_failure(monkeypatch):
