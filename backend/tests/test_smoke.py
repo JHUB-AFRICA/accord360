@@ -29,7 +29,11 @@ def test_partner_and_agreement_creation(monkeypatch):
     # Drive integration — no test may depend on real Google credentials.
     from app.modules.agreements import service as agreement_service
 
-    monkeypatch.setattr(agreement_service.google_drive, "copy_template", lambda master_doc_id, name: "smoke-test-copy")
+    monkeypatch.setattr(
+        agreement_service.google_drive,
+        "copy_template",
+        lambda master_doc_id, name, *, parent_id=None: "smoke-test-copy",
+    )
     monkeypatch.setattr(agreement_service.google_drive, "grant_permission", lambda doc_id, email, role="writer", notify=True, message=None: f"perm-{email}")
     monkeypatch.setattr(agreement_service.google_drive, "doc_url", lambda doc_id: f"https://docs.google.com/document/d/{doc_id}/edit")
 
