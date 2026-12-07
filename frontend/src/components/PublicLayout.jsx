@@ -1,9 +1,11 @@
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { ArrowRight, Menu, X } from "lucide-react";
+import { Menu, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import useSignupEnabled from "../lib/useSignupEnabled";
 import jkuatLogo from "../assets/jkuat-logo.jpg";
 
 export default function PublicLayout() {
+  const signupEnabled = useSignupEnabled();
   const [open, setOpen] = useState(false);
   const location = useLocation();
 
@@ -27,19 +29,19 @@ export default function PublicLayout() {
           <NavLink to="/#about">About Linkages</NavLink>
           <NavLink to="/#agreement-types">Agreement Types</NavLink>
           <NavLink to="/#process">Process</NavLink>
-          <NavLink to="/#eligibility">Eligibility</NavLink>
+          <NavLink to="/#access">Access</NavLink>
           <NavLink to="/#faq">FAQs</NavLink>
           <Link className="secondary-button compact-button" to="/login">Sign in</Link>
-          <Link className="primary-button compact-button" to="/partner/register">Start partnership <ArrowRight size={16} /></Link>
+          {signupEnabled && <Link className="primary-button compact-button" to="/signup">Create account</Link>}
         </nav>
       </header>
       <main id="main-content"><Outlet /></main>
       <footer className="public-footer">
         <div className="public-footer-grid">
           <div><div className="public-brand footer-brand"><span className="brand-mark brand-logo"><img src={jkuatLogo} alt="JKUAT logo" /></span><span><strong>Accord360</strong><small>Directorate of Linkages (RPE)</small></span></div><p>Supporting transparent, accountable and measurable institutional partnerships at Jomo Kenyatta University of Agriculture and Technology.</p></div>
-          <div><h3>Resources</h3><a href="#agreement-types">Agreement types</a><a href="#process">Partnership process</a><a href="#eligibility">Eligibility guidance</a></div>
-          <div><h3>Policies</h3><span>Intellectual Property Policy</span><span>Data Protection Policy</span><span>Governing Statutes</span></div>
-          <div><h3>Contact</h3><span>Official contact to be confirmed</span><span>Official location to be confirmed</span><Link to="/login">System help</Link></div>
+          <div><h3>Explore</h3><a href="#support">What we support</a><a href="#agreement-types">Agreement types</a><a href="#process">Agreement lifecycle</a><a href="#access">Role-based access</a></div>
+          <div><h3>System</h3><Link to="/login">Sign in</Link>{signupEnabled && <Link to="/signup">Create account</Link>}<a href="#faq">Frequently asked questions</a><a href="#help">Help and contact</a></div>
+          <div><h3>Accord360</h3><span>Internal agreement-management workspace</span><span>Directorate of Linkages · RPE</span><Link to="/login">System help</Link></div>
         </div>
         <div className="footer-bottom"><span>© 2026 Jomo Kenyatta University of Agriculture and Technology</span><span>Demonstration data for prototype purposes</span></div>
       </footer>
