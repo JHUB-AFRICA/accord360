@@ -3,7 +3,7 @@
 Use this instead of the demo seed on a fresh database — locally or in the
 Docker/Postgres stack:
 
-    python -m app.bootstrap --email you@example.org --name "Your Name" --role linkages
+    python -m app.bootstrap --email you@example.org --name "Your Name" --role linkages_admin
     python -m app.bootstrap --email a@example.org --name "A" --role legal --password '...'
 
 The password is prompted for when --password is omitted (so it stays out of
@@ -22,9 +22,9 @@ from sqlalchemy import select
 from .core.security import hash_password
 from .db.session import SessionLocal
 from .models import User
-from .seed import seed_field_definitions
+from .seed import seed_field_definitions, seed_partner_reference_data, seed_schools
 
-ROLES = ("researcher", "linkages", "legal", "me", "admin")
+ROLES = ("researcher", "linkages_admin", "director_linkages", "legal", "me", "dvc_rpe")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -45,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     db = SessionLocal()
     try:
         seed_field_definitions(db)
+        seed_partner_reference_data(db)
+        seed_schools(db)
         if db.scalar(select(User).where(User.email == email)):
             db.commit()
             print(f"{email} already exists — left unchanged.")

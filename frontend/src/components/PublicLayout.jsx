@@ -43,7 +43,7 @@ export default function PublicLayout() {
           <div><h3>System</h3><Link to="/login">Sign in</Link>{signupEnabled && <Link to="/signup">Create account</Link>}<a href="#faq">Frequently asked questions</a><a href="#help">Help and contact</a></div>
           <div><h3>Accord360</h3><span>Internal agreement-management workspace</span><span>Directorate of Linkages · RPE</span><Link to="/login">System help</Link></div>
         </div>
-        <div className="footer-bottom"><span>© 2026 Jomo Kenyatta University of Agriculture and Technology</span><span>Demonstration data for prototype purposes</span></div>
+        <div className="footer-bottom"><span>© 2026 Jomo Kenyatta University of Agriculture and Technology</span><span>Directorate of Linkages · RPE Division</span></div>
       </footer>
     </div>
   );

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 import re
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status, HTTPException
@@ -15,9 +16,13 @@ from app.integrations import google_drive
 from app.integrations.google_drive import DriveError
 from app.modules.users.models import User
 from .schemas import (
+    OverdueProgressOut,
+    ProgressQuarterOut,
     AgreementCreate,
+    CommitteeUpdate,
     AgreementDetailOut,
     AgreementListOut,
+    RenewalDecisionRequest,
     AgreementUpdate,
     ProgressUpdateCreate,
     ProgressUpdateOut,
@@ -26,7 +31,7 @@ from .schemas import (
     ProgressWorkspaceOut,
 )
 from app.modules.workflows.schemas import TransitionRequest
-from . import service
+from . import progress_schedule, service
 
 router = APIRouter(prefix="/agreements", tags=["Agreements"])
 progress_router = APIRouter(tags=["Progress updates"])
@@ -37,6 +42,16 @@ def list_agreements(
     search: str | None = None,
     status_filter: str | None = Query(default=None, alias="status"),
     department: str | None = None,
+    partnership_category: str | None = None,
+    agreement_instrument: str | None = None,
+    partner_type: str | None = None,
+    country_code: str | None = None,
+    region: str | None = None,
+    partner_id: int | None = None,
+    expiry_from: date | None = None,
+    expiry_to: date | None = None,
+    researcher_id: int | None = None,
+    financial_year: int | None = Query(default=None, ge=2000, le=2100),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -46,6 +61,16 @@ def list_agreements(
         search=search,
         status_filter=status_filter,
         department=department,
+        partnership_category=partnership_category,
+        agreement_instrument=agreement_instrument,
+        partner_type=partner_type,
+        country_code=country_code,
+        region=region,
+        partner_id=partner_id,
+        expiry_from=expiry_from,
+        expiry_to=expiry_to,
+        researcher_id=researcher_id,
+        financial_year=financial_year,
     )
 
 
@@ -90,11 +115,52 @@ def transition_agreement(
     return service.transition_agreement(db, user, agreement_id, payload, request)
 
 
+@router.post("/{agreement_id}/renewal-decision", response_model=AgreementDetailOut)
+def decide_renewal(
+    agreement_id: int,
+    payload: RenewalDecisionRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from .renewal import decide_renewal as decide
+
+    return decide(db, user, agreement_id, payload, request)
+
+
+@router.put("/{agreement_id}/committee", response_model=AgreementDetailOut)
+def save_committee(
+    agreement_id: int,
+    payload: CommitteeUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Replace the agreement committee with the submitted list."""
+    from .committee import save_committee as save
+
+    return save(db, user, agreement_id, payload, request)
+
+
+@router.post("/{agreement_id}/drive/retry", response_model=AgreementDetailOut)
+def retry_drive_setup(
+    agreement_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Try the background Google Doc setup again after it failed."""
+    from .drive_setup import request_retry
+
+    request_retry(db, user, agreement_id)
+    db.expire_all()
+    return service.get_agreement_detail(db, user, agreement_id)
+
+
 @router.post("/{agreement_id}/drive-access/reconcile")
 def reconcile_drive_access(
     agreement_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(require_roles("linkages")),
+    user: User = Depends(require_roles("linkages_admin")),
 ):
     """Repair the agreement's direct Google Drive permissions.
 
@@ -121,7 +187,7 @@ def reconcile_drive_access(
 def inspect_drive_access(
     agreement_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(require_roles("linkages")),
+    user: User = Depends(require_roles("linkages_admin")),
 ):
     agreement = db.get(service.Agreement, agreement_id)
     if not agreement:
@@ -142,7 +208,7 @@ async def upload_final_signed_document(
     request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    user: User = Depends(require_roles("linkages")),
+    user: User = Depends(require_roles("linkages_admin")),
 ):
     content = await file.read(service.MAX_SIGNED_FILE_SIZE + 1)
     return service.upload_final_signed_document(
@@ -155,7 +221,7 @@ def export_signing_copy(
     agreement_id: int,
     format: str = Query(..., pattern="^(pdf|docx)$"),
     db: Session = Depends(get_db),
-    user: User = Depends(require_roles("linkages")),
+    user: User = Depends(require_roles("linkages_admin")),
 ):
     payload, content_type, filename = service.export_signing_copy(db, user, agreement_id, format)
     return Response(
@@ -223,7 +289,7 @@ def get_progress_workspace(
 def retry_progress_workspace(
     agreement_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(require_roles("linkages")),
+    user: User = Depends(require_roles("linkages_admin")),
 ):
     agreement = db.get(service.Agreement, agreement_id)
     if not agreement:
@@ -256,6 +322,25 @@ def list_agreement_progress_submissions(
     user: User = Depends(get_current_user),
 ):
     return service.list_progress_submissions(db, user, agreement_id)
+
+
+@progress_router.get("/agreements/{agreement_id}/progress-schedule", response_model=list[ProgressQuarterOut])
+def get_progress_schedule(
+    agreement_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Each quarter this agreement owes a progress report for, with its due date and status."""
+    return progress_schedule.agreement_schedule(db, user, agreement_id)
+
+
+@progress_router.get("/progress-schedule/overdue", response_model=list[OverdueProgressOut])
+def list_overdue_progress_reports(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Overdue quarterly reports on the agreements this user can see."""
+    return progress_schedule.overdue_reports(db, user)
 
 
 @progress_router.get("/progress-updates", response_model=list[ProgressUpdateOut])

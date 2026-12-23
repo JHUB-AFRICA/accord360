@@ -34,10 +34,13 @@ def _decode_cursor(value: str) -> tuple[datetime, int]:
 @router.get("", response_model=NotificationTimeline)
 def list_notifications(
     limit: int = Query(20, ge=1, le=50), cursor: str | None = None,
-    unread_only: bool = False, category: str | None = None,
+    unread_only: bool = False, category: str | None = None, open_tasks: bool = False,
     db: Session = Depends(get_db), user: User = Depends(get_current_user),
 ):
     conditions = [Notification.user_id == user.id]
+    if open_tasks:
+        # The "Needs your attention" strip: things this user still has to do.
+        conditions += [Notification.requires_action.is_(True), Notification.resolved_at.is_(None)]
     if unread_only:
         conditions.append(Notification.is_read.is_(False))
     if category:

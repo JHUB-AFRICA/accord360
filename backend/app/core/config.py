@@ -64,6 +64,14 @@ class Settings:
     seed_demo_data: bool = env_bool("SEED_DEMO_DATA", True)
     # Open self-service signup (email + office, no verification). Demos only.
     allow_demo_signup: bool = env_bool("ALLOW_DEMO_SIGNUP", False)
+    # Minutes between checks that restore each Google Doc's access to what the
+    # workflow allows (extra shares removed, editors who should be readers
+    # set back to read-only). 0 turns the check off.
+    drive_access_sweep_minutes: int = int(os.getenv("DRIVE_ACCESS_SWEEP_MINUTES", "10"))
+    # Quarterly progress reports are owed from this date on (ISO date). Older
+    # quarters are not chased, so agreements signed before quarterly reporting
+    # began do not arrive with a backlog of "overdue" reports.
+    progress_reports_from: str = os.getenv("PROGRESS_REPORTS_FROM", "2026-07-01")
     log_level: str = os.getenv("LOG_LEVEL", "INFO").strip().upper()
     email_enabled: bool = env_bool("EMAIL_ENABLED", False)
     email_provider: str = os.getenv("EMAIL_PROVIDER", "console").strip().lower()

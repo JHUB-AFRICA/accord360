@@ -72,8 +72,8 @@ export async function listUsers() {
   return (await api("/users")).map(normalizeUser);
 }
 
-export async function listResearchers() {
-  return (await api("/users/researchers")).map(normalizeUser);
+export async function listResearchers({ includeInactive = false } = {}) {
+  return (await api(`/users/researchers${includeInactive ? "?include_inactive=true" : ""}`)).map(normalizeUser);
 }
 
 export async function createUser(payload) {
@@ -86,6 +86,32 @@ export async function updateUser(id, payload) {
 
 export async function listPartners() {
   return (await api("/partners")).map(normalizePartner);
+}
+
+export async function checkPartnerRelationship(id) {
+  return api(`/partners/${Number(id)}/relationship-check`);
+}
+
+export async function checkPartnerNameRelationship(name) {
+  return api(`/partners/relationship-check?name=${encodeURIComponent(name)}`);
+}
+
+export async function createClearanceRequest(payload) { return api("/partners/clearance-requests", { method: "POST", body: JSON.stringify(payload) }); }
+export async function listClearanceRequests() { return api("/partners/clearance-requests"); }
+export async function resubmitClearanceRequest(id, payload) { return api(`/partners/clearance-requests/${Number(id)}`, { method: "PUT", body: JSON.stringify(payload) }); }
+export async function withdrawClearanceRequest(id, comment = null) { return api(`/partners/clearance-requests/${Number(id)}/withdraw`, { method: "POST", body: JSON.stringify({ comment: comment || null }) }); }
+export async function actOnClearanceRequest(id, payload) { return api(`/partners/clearance-requests/${Number(id)}/action`, { method: "POST", body: JSON.stringify(payload) }); }
+
+export async function createRelationshipException(payload) {
+  return api("/partners/relationship-exceptions", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function listRelationshipExceptions() {
+  return api("/partners/relationship-exceptions");
+}
+
+export async function actOnRelationshipException(id, action, comment = "") {
+  return api(`/partners/relationship-exceptions/${Number(id)}/action`, { method: "POST", body: JSON.stringify({ action, comment }) });
 }
 
 export async function getPartner(id) {
@@ -107,6 +133,10 @@ export async function listPartnerReviews(id) {
 
 export async function reviewPartner(id, status, reason) {
   return api(`/partners/${Number(id)}/review`, { method: "POST", body: JSON.stringify({ status, reason }) });
+}
+
+export async function getTemplateSharing() {
+  return api("/templates/sharing");
 }
 
 export async function listTemplates({ documentType = "", agreementType = "", includeArchived = false } = {}) {
@@ -136,6 +166,10 @@ export async function deactivateTemplate(id) {
   return api(`/templates/${Number(id)}/deactivate`, { method: "POST" });
 }
 
+export async function saveCommittee(agreementId, members) {
+  return normalizeAgreementDetail(await api(`/agreements/${Number(agreementId)}/committee`, { method: "PUT", body: JSON.stringify({ members }) }));
+}
+
 export async function createProgressUpdate(agreementId, payload) {
   return api(`/agreements/${Number(agreementId)}/progress-updates`, { method: "POST", body: JSON.stringify(payload) });
 }
@@ -157,6 +191,15 @@ export async function listProgressSubmissions(agreementId = null) {
   return api(path);
 }
 
+// Quarters on the July-June financial year, each with its due date and status.
+export async function getProgressSchedule(agreementId) {
+  return api(`/agreements/${Number(agreementId)}/progress-schedule`);
+}
+
+export async function listOverdueProgress() {
+  return api("/progress-schedule/overdue");
+}
+
 export async function listProgressUpdates(agreementId = null) {
   const query = cleanParams({ agreement_id: agreementId ? Number(agreementId) : undefined });
   return api(`/progress-updates${query ? `?${query}` : ""}`);
@@ -174,6 +217,11 @@ export async function createAgreement(payload) {
 
 export async function getAgreement(id) {
   return normalizeAgreementDetail(await api(`/agreements/${Number(id)}`));
+}
+
+// The Google Doc is prepared in the background; retry after it failed.
+export async function retryDriveSetup(id) {
+  return normalizeAgreementDetail(await api(`/agreements/${Number(id)}/drive/retry`, { method: "POST" }));
 }
 
 export async function getDriveAccessStatus(agreementId) {
@@ -220,11 +268,19 @@ export async function updateAgreement(id, payload) {
   return normalizeAgreementDetail(await api(`/agreements/${Number(id)}`, { method: "PATCH", body: JSON.stringify(payload) }));
 }
 
+export async function listReferenceData(category = "") {
+  return api(`/reference-data${category ? `?category=${encodeURIComponent(category)}` : ""}`);
+}
+
 export async function transitionAgreement(id, action, comment = null, extra = {}) {
   return normalizeAgreementDetail(await api(`/agreements/${Number(id)}/transition`, {
     method: "POST",
     body: JSON.stringify({ action, comment: comment || null, ...extra })
   }));
+}
+
+export async function decideRenewal(id, action, comment = null) {
+  return normalizeAgreementDetail(await api(`/agreements/${Number(id)}/renewal-decision`, { method: "POST", body: JSON.stringify({ action, comment }) }));
 }
 
 export async function uploadAgreementDraft(id, file) {
@@ -255,8 +311,9 @@ export async function updateVersionComment(commentId, status) {
   return api(`/comments/${Number(commentId)}`, { method: "PATCH", body: JSON.stringify({ status }) });
 }
 
-export async function listNotifications({ limit = 20, cursor, unreadOnly = false, category } = {}) {
+export async function listNotifications({ limit = 20, cursor, unreadOnly = false, category, openTasks = false } = {}) {
   const params = new URLSearchParams({ limit: String(limit) });
+  if (openTasks) params.set("open_tasks", "true");
   if (cursor) params.set("cursor", cursor);
   if (unreadOnly) params.set("unread_only", "true");
   if (category) params.set("category", category);

@@ -17,10 +17,12 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 
 
 @auth_router.get("/config")
-def auth_config():
+def auth_config(db: Session = Depends(get_db)):
     from app.core.config import settings
+    from app.modules.configuration.service import list_schools
 
-    return {"demo_signup_enabled": settings.allow_demo_signup}
+    # Sign-up happens before authentication, so the school list comes from here.
+    return {"demo_signup_enabled": settings.allow_demo_signup, "schools": list_schools(db)}
 
 
 @auth_router.post("/signup", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -36,13 +38,13 @@ def me(user: User = Depends(get_current_user)):
 router = APIRouter(prefix="/users", tags=["Users"])
 
 
-# NOTE(rebuild-phase0): admin/director_linkages removed per REBUILD_BRIEF.md
-# Section 1. Per ground rule 0.1, admin-shaped capabilities belong to
-# linkages instead.
+# Linkages office management is available to both its operational Admin and
+# Director; workflow transitions themselves remain constrained in the
+# agreement service.
 @router.get("", response_model=list[UserOut])
 def list_users(
     db: Session = Depends(get_db),
-    _: User = Depends(require_roles("linkages")),
+    _: User = Depends(require_roles("linkages_admin", "director_linkages")),
 ):
     return service.list_users(db)
 
@@ -52,9 +54,10 @@ def list_users(
 @router.get("/researchers", response_model=list[UserOut])
 def list_researchers(
     db: Session = Depends(get_db),
-    _: User = Depends(require_roles("linkages")),
+    _: User = Depends(require_roles("linkages_admin", "director_linkages", "me")),
+    include_inactive: bool = False,
 ):
-    return service.list_researchers(db)
+    return service.list_researchers(db, include_inactive=include_inactive)
 
 
 @router.post("", response_model=UserOut, status_code=status.HTTP_201_CREATED)
@@ -62,7 +65,7 @@ def create_user(
     payload: UserCreate,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_roles("linkages")),
+    actor: User = Depends(require_roles("linkages_admin", "director_linkages")),
 ):
     return service.create_user(db, payload, request, actor)
 
@@ -73,7 +76,7 @@ def update_user(
     payload: UserUpdate,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_roles("linkages")),
+    actor: User = Depends(require_roles("linkages_admin", "director_linkages")),
 ):
     return service.update_user(db, user_id, payload, request, actor)
 

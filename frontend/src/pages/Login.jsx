@@ -5,6 +5,7 @@ import { DEMO_ACCOUNTS } from "../data/mockData";
 import { getAuthConfig } from "../lib/backend.js";
 import { useAuth } from "../context/AuthContext";
 import { roleHome } from "../lib/roles";
+import jkuatLogo from "../assets/jkuat-logo.jpg";
 
 export default function Login() {
   const { user, login, sessionMessage, clearSessionMessage, isMockMode } = useAuth();
@@ -46,7 +47,7 @@ export default function Login() {
 
   return (
     <div className="auth-page">
-      <div className="auth-brand-panel"><Link className="public-brand auth-brand" to="/"><span className="brand-mark">A</span><span><strong>Accord360</strong><small>Directorate of Linkages (RPE)</small></span></Link><div><span className="hero-kicker">JKUAT partnership portal</span><h1>Secure access to every stage of the partnership lifecycle.</h1><p>Each user is routed to a workspace designed for their institutional responsibility.</p></div><ul><li><ShieldCheck /> Role-specific navigation and actions</li><li><LockKeyhole /> Audited approval gates</li><li><Mail /> Action-linked notifications</li></ul></div>
+      <div className="auth-brand-panel"><Link className="public-brand auth-brand" to="/"><span className="brand-mark brand-logo"><img src={jkuatLogo} alt="JKUAT logo" /></span><span><strong>Accord360</strong><small>Directorate of Linkages (RPE)</small></span></Link><div><span className="hero-kicker">JKUAT partnership portal</span><h1>Secure access to every stage of the partnership lifecycle.</h1><p>Each user is routed to a workspace designed for their institutional responsibility.</p></div><ul><li><ShieldCheck /> Role-specific navigation and actions</li><li><LockKeyhole /> Audited approval gates</li><li><Mail /> Action-linked notifications</li></ul></div>
       <main className="auth-form-panel">
         <form className="auth-card" onSubmit={submit} noValidate>
           <div className="auth-card-head"><span className="auth-logo"><LockKeyhole /></span><h2>Sign in to Accord360</h2><p>Use your approved JKUAT institutional account.</p></div>

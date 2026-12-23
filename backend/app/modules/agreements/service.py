@@ -13,6 +13,7 @@ generation engine are Phase 2/3 work and are intentionally not built here.
 
 from __future__ import annotations
 
+from datetime import date
 from io import BytesIO
 import logging
 from pathlib import Path
@@ -26,25 +27,32 @@ from uuid import uuid4
 from dateutil.relativedelta import relativedelta
 
 from ...access import (
+    EXECUTIVE_ROLES,
+    RESEARCHER_EDIT_STATUSES,
     apply_agreement_scope,
+    can_edit_committee,
     ensure_can_edit_agreement,
     ensure_can_view_agreement,
 )
 from ...deps import audit
 from ...core.config import AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID, settings
 from ...timeutils import utc_now
-from .models import Agreement, AgreementDrivePermission, AgreementVersion, ProgressSubmission, ProgressUpdate, ProgressWorkspace
+from . import drive_setup
+from .models import Agreement, AgreementDrivePermission, AgreementTerm, AgreementVersion, ProgressSubmission, ProgressUpdate, ProgressWorkspace
 from app.integrations import google_drive
 from app.integrations.google_drive import DriveError
 from app.utils import storage
-from app.modules.partners.models import Partner
+from app.modules.partners.models import Partner, RelationshipException, PartnerClearanceRequest
 from app.modules.users.models import User
 from app.modules.workflows.models import WorkflowEvent
 from app.modules.templates import service as template_service
 from app.modules.templates.models import Template
-from .schemas import AgreementCreate, AgreementDetailOut, AgreementUpdate, ProgressSubmissionCreate, ProgressUpdateCreate
+from app.modules.configuration.models import ReferenceData
+from app.modules.configuration.service import require_school
+from .committee import request_committee
+from .schemas import AgreementCreate, AgreementDetailOut, AgreementListOut, AgreementUpdate, ProgressSubmissionCreate, ProgressUpdateCreate
 from app.modules.workflows.schemas import TransitionRequest
-from ..workflows.service import notify_roles, notify_user, resolve_notifications
+from ..workflows.service import notify_roles, notify_user, resolve_clearance_notifications, resolve_notifications
 
 __all__ = [
     "notify_roles",
@@ -59,6 +67,7 @@ __all__ = [
     "upload_final_signed_document",
     "export_signing_copy",
     "available_actions",
+    "start_renewal",
     "create_progress_update",
     "list_progress_updates",
     "desired_drive_access",
@@ -77,14 +86,21 @@ logger = logging.getLogger("accord360.agreements")
 LOAD_OPTIONS = (
     selectinload(Agreement.partner),
     selectinload(Agreement.researcher),
+    selectinload(Agreement.classified_by),
     selectinload(Agreement.versions).selectinload(AgreementVersion.uploaded_by),
+    selectinload(Agreement.terms),
+    selectinload(Agreement.committee_members),
     selectinload(Agreement.progress_updates),
     selectinload(Agreement.progress_workspace),
     selectinload(Agreement.progress_submissions).selectinload(ProgressSubmission.submitted_by),
     selectinload(Agreement.workflow_events).selectinload(WorkflowEvent.actor),
 )
 
-RESEARCHER_EDIT_FIELDS = {"title", "department", "start_date", "end_date"}
+RESEARCHER_EDIT_FIELDS = {"title", "department", "start_date", "end_date", "term_months"}
+# Notes written by or for the Researcher. Other hand-off notes are internal to
+# Linkages and Legal and are not sent to the Researcher.
+RESEARCHER_VISIBLE_NOTES = {"submit", "resubmit", "return_to_researcher", "withdraw", "close", "renewal_started", "renewal_requested", "renewal_not_wanted", "renewal_approved", "renewal_declined"}
+LINKAGES_OFFICE_ROLES = {"linkages_admin", "director_linkages"}
 
 # Status transition graph — REBUILD_BRIEF.md Section 2.4. Only the
 # user-triggered edges are exposed via TransitionRequest; the two
@@ -96,33 +112,59 @@ RESEARCHER_EDIT_FIELDS = {"title", "department", "start_date", "end_date"}
 TRANSITIONS: dict[tuple[str, str], tuple[str, set[str]]] = {
     # Researcher confirms the partner's edits are satisfactory and submits to
     # Linkages. The partner is cut off from the Doc at this point.
-    ("draft_generated", "submit"): ("linkages_review", {"researcher"}),
-    # Linkages reviews/edits the Doc, then either sends it to Legal or back to
-    # the Researcher. Every agreement goes through Legal before signing.
-    ("linkages_review", "send_to_legal"): ("legal_review", {"linkages"}),
-    ("linkages_review", "return_to_researcher"): ("returned_to_researcher", {"linkages"}),
-    # Legal comments/edits in the Doc, then returns it to Linkages or approves.
-    ("legal_review", "return_to_linkages"): ("linkages_review", {"legal"}),
+    ("draft_generated", "submit"): ("linkages_admin_review", {"researcher"}),
+    # The Admin owns completeness and classification; the Director alone is
+    # the office gatekeeper for every Legal hand-off.
+    ("linkages_admin_review", "submit_to_director"): ("director_linkages_review", {"linkages_admin"}),
+    ("linkages_admin_review", "return_to_researcher"): ("returned_to_researcher", {"linkages_admin"}),
+    ("director_linkages_review", "return_to_linkages_admin"): ("linkages_admin_review", {"director_linkages"}),
+    ("director_linkages_review", "send_to_legal"): ("legal_review", {"director_linkages"}),
+    # Legal corrections always re-enter through Admin and must receive a new
+    # Director decision before they can return to Legal.
+    ("legal_review", "return_to_linkages_admin"): ("linkages_admin_review", {"legal"}),
     ("legal_review", "approve"): ("approved_for_signing", {"legal"}),
-    ("returned_to_researcher", "resubmit"): ("linkages_review", {"researcher"}),
-    ("approved_for_signing", "start_signing"): ("awaiting_signatures", {"linkages"}),
+    ("returned_to_researcher", "resubmit"): ("linkages_admin_review", {"researcher"}),
+    ("approved_for_signing", "start_signing"): ("awaiting_signatures", {"linkages_admin"}),
     # Safety valve: if the Doc's content changed after Legal approved it,
     # Linkages sends it back through Legal review instead of being stuck on a
     # "changed after approval" error. Only offered/allowed when a change is
     # actually detected (see SEND_BACK_TO_LEGAL_STATUSES).
-    ("approved_for_signing", "send_to_legal"): ("legal_review", {"linkages"}),
-    ("awaiting_signatures", "send_to_legal"): ("legal_review", {"linkages"}),
-    ("awaiting_signatures", "mark_fully_executed"): ("fully_executed", {"linkages"}),
-    # TODO(spec): confirm exact renewal semantics with Linkages Office
-    # (Section 2.5) — minimum implemented default: expired -> approved_for_signing.
-    ("expired", "renew"): ("approved_for_signing", {"me"}),
+    ("approved_for_signing", "request_legal_rereview"): ("director_linkages_review", {"linkages_admin"}),
+    ("awaiting_signatures", "request_legal_rereview"): ("director_linkages_review", {"linkages_admin"}),
+    ("approved_for_signing", "send_to_legal"): ("legal_review", {"director_linkages"}),
+    ("awaiting_signatures", "send_to_legal"): ("legal_review", {"director_linkages"}),
+    ("awaiting_signatures", "mark_fully_executed"): ("fully_executed", {"linkages_admin"}),
+    # M&E archives an expired agreement only after the Director has decided
+    # not to renew it (renewal.py). Renewing goes through renewal.py too.
     ("expired", "archive"): ("archived", {"me"}),
+}
+
+# Stopping an agreement that will not go ahead. Nothing is deleted: the
+# record, its history and the Doc stay, read-only, and the partner is free for
+# new work. The Researcher may withdraw until Legal approves; Linkages may
+# close it while it is with them.
+STOPPED_STATUSES = {"withdrawn", "closed"}
+for _status in ("draft_generated", "returned_to_researcher", "linkages_admin_review", "director_linkages_review", "legal_review"):
+    TRANSITIONS[(_status, "withdraw")] = ("withdrawn", {"researcher"})
+for _status, _roles in {
+    "draft_generated": {"linkages_admin"},
+    "returned_to_researcher": {"linkages_admin"},
+    "linkages_admin_review": {"linkages_admin"},
+    "director_linkages_review": {"director_linkages"},
+}.items():
+    TRANSITIONS[(_status, "close")] = ("closed", _roles)
+
+# What the Researcher is told as their agreement moves on without them.
+RESEARCHER_PROGRESS = {
+    "send_to_legal": ("Under Legal review", "{title} is now with Legal for review. Linkages will contact you if anything needs to change."),
+    "approve": ("Approved for signing", "Legal has approved {title}. Linkages will arrange the signing."),
+    "start_signing": ("Signing has started", "Linkages has started the signing of {title}."),
 }
 
 
 # From Legal approval onward nobody edits the Doc: everyone with direct access
 # is a reader, so the approved text cannot drift before signing.
-DRIVE_READ_ONLY_STATUSES = {"approved_for_signing", "awaiting_signatures", "fully_executed", "expired", "archived"}
+DRIVE_READ_ONLY_STATUSES = {"approved_for_signing", "awaiting_signatures", "fully_executed", "expired", "archived", "withdrawn", "closed"}
 # Statuses where "send_to_legal" means "send back for re-review because the
 # approved Doc changed" and is gated on that change being detected.
 SEND_BACK_TO_LEGAL_STATUSES = {"approved_for_signing", "awaiting_signatures"}
@@ -146,11 +188,12 @@ def _transition_recipient_roles(to_status: str) -> set[str]:
     7-trigger notification table is Phase 3, Section 4.6).
     """
     mapping = {
-        "linkages_review": {"linkages"},
+        "linkages_admin_review": {"linkages_admin"},
+        "director_linkages_review": {"director_linkages"},
         "legal_review": {"legal"},
         "returned_to_researcher": set(),  # the agreement's own Researcher is notified explicitly
-        "approved_for_signing": {"linkages"},
-        "awaiting_signatures": {"linkages"},
+        "approved_for_signing": {"linkages_admin"},
+        "awaiting_signatures": {"linkages_admin"},
         # The agreement's own Researcher is notified explicitly at the final
         # upload because notify_roles cannot scope a role to one agreement.
         "fully_executed": {"legal", "me"},
@@ -168,6 +211,7 @@ def available_actions(user: User, agreement: Agreement) -> list[str]:
         action
         for (from_status, action), (_, roles) in TRANSITIONS.items()
         if from_status == agreement.status and user.role in roles
+        and not (action == "archive" and agreement.renewal_state != "renewal_declined")
     ]
 
 
@@ -270,19 +314,28 @@ def desired_drive_access(db: Session, agreement: Agreement, status: str | None =
     status = status or agreement.status
     rows: list[dict[str, str]] = []
     drive_role = "reader" if status in DRIVE_READ_ONLY_STATUSES else "writer"
+    # Reviewers must be looking at a text that does not change under them.
+    researcher_role = "writer" if status in RESEARCHER_EDIT_STATUSES else "reader"
 
     researcher = agreement.researcher or db.get(User, agreement.researcher_id)
     if researcher and researcher.email and researcher.is_active:
-        rows.append({"role": "researcher", "email": researcher.email, "drive_role": drive_role})
+        rows.append({"role": "researcher", "email": researcher.email, "drive_role": researcher_role})
 
-    partner = agreement.partner or db.get(Partner, agreement.partner_id)
-    if status == "draft_generated" and partner and partner.contact_email:
-        rows.append({"role": "partner", "email": partner.contact_email, "drive_role": drive_role})
+    partner_may_edit = status == "draft_generated" or (status == "returned_to_researcher" and agreement.partner_input_required)
+    if partner_may_edit and agreement.drafting_contact_email:
+        rows.append({"role": "partner", "email": agreement.drafting_contact_email, "drive_role": drive_role})
 
-    if status in {"linkages_review", "legal_review", "returned_to_researcher", "approved_for_signing", "awaiting_signatures", "fully_executed", "expired", "archived"}:
-        rows.extend({"role": "linkages", "email": email, "drive_role": drive_role} for email in _staff_emails(db, "linkages"))
+    if status in {"linkages_admin_review", "director_linkages_review", "legal_review", "returned_to_researcher", "approved_for_signing", "awaiting_signatures", "fully_executed", "expired", "archived", "withdrawn", "closed"}:
+        for office_role in LINKAGES_OFFICE_ROLES:
+            rows.extend({"role": office_role, "email": email, "drive_role": drive_role} for email in _staff_emails(db, office_role))
     if status == "legal_review":
         rows.extend({"role": "legal", "email": email, "drive_role": drive_role} for email in _staff_emails(db, "legal"))
+    # Drive holds one role per person, so someone with two workflow roles gets
+    # the stronger one instead of being switched back and forth.
+    editors = {_canonical_email(row["email"]) for row in rows if row["drive_role"] == "writer"}
+    for row in rows:
+        if _canonical_email(row["email"]) in editors:
+            row["drive_role"] = "writer"
     return rows
 
 
@@ -591,8 +644,8 @@ def inspect_drive_access(db: Session, agreement: Agreement) -> dict:
         and not any(detail.get("inherited") for detail in (item.get("permissionDetails") or []))
     }
     missing = sorted(email for email in desired_emails if email not in direct)
-    expected_role = "reader" if agreement.status in DRIVE_READ_ONLY_STATUSES else "writer"
-    wrong_role = sorted(email for email in desired_emails if email in direct and direct[email].get("role") != expected_role)
+    expected_roles = {item["email"].strip().lower(): item["drive_role"] for item in desired}
+    wrong_role = sorted(email for email, role in expected_roles.items() if email in direct and direct[email].get("role") != role)
     active = list(db.scalars(select(AgreementDrivePermission).where(
         AgreementDrivePermission.agreement_id == agreement.id,
         AgreementDrivePermission.revoked_at.is_(None),
@@ -637,10 +690,11 @@ def _apply_drive_side_effects(db: Session, agreement: Agreement, action: str, ac
         if action == "submit":
             # Cut the external partner off immediately, then bring in Linkages.
             _revoke_drive_access(db, agreement, role="partner")
-            _grant_staff(db, agreement, "linkages")
+            _grant_staff(db, agreement, "linkages_admin")
+            _grant_staff(db, agreement, "director_linkages")
         elif action == "send_to_legal":
             _grant_staff(db, agreement, "legal")
-        elif action == "return_to_linkages":
+        elif action == "return_to_linkages_admin":
             _revoke_drive_access(db, agreement, role="legal")
         elif action == "approve":
             _revoke_drive_access(db, agreement, role="legal")
@@ -659,6 +713,76 @@ def scoped_query(user: User):
     return apply_agreement_scope(stmt, user)
 
 
+def _return_to_current_term(db: Session, agreement: Agreement) -> None:
+    """A renewal was stopped: lock its draft Doc, then point the agreement
+    back at the signed term it was going to replace."""
+    current = db.scalar(select(AgreementTerm).where(
+        AgreementTerm.agreement_id == agreement.id, AgreementTerm.number == agreement.renewal_round,
+    ))
+    if agreement.template_copy_doc_id and current and current.doc_id and current.doc_id != agreement.template_copy_doc_id:
+        try:
+            reconcile_drive_access(db, agreement, target_status="closed")
+        except DriveError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        agreement.template_copy_doc_id = current.doc_id
+        agreement.template_copy_url = google_drive.doc_url(current.doc_id)
+    elif not agreement.template_copy_doc_id and current and current.doc_id:
+        # Stopped before the renewal copy was made: point back at the signed Doc.
+        agreement.template_copy_doc_id = current.doc_id
+        agreement.template_copy_url = google_drive.doc_url(current.doc_id)
+    agreement.renewal_round -= 1
+    agreement.renewal_state = "renewal_declined"
+    agreement.partner_input_required = False
+    agreement.approved_at = agreement.approved_by_name = agreement.approved_doc_modified_at = None
+
+
+def start_renewal(db: Session, agreement: Agreement, user: User) -> None:
+    """The Director approved a renewal: keep a record of the term in force,
+    give the Researcher and the partner a fresh copy of its Doc to redraft,
+    and send the agreement round the usual review path as a renewal."""
+    term_number = agreement.renewal_round + 1
+    if not db.scalar(select(AgreementTerm.id).where(AgreementTerm.agreement_id == agreement.id, AgreementTerm.number == term_number)):
+        signed = db.scalar(select(AgreementVersion).where(
+            AgreementVersion.agreement_id == agreement.id, AgreementVersion.is_final.is_(True),
+            AgreementVersion.term_number == term_number,
+        ))
+        db.add(AgreementTerm(
+            agreement_id=agreement.id, number=term_number, start_date=agreement.start_date, end_date=agreement.end_date,
+            doc_id=agreement.template_copy_doc_id, signed_version_id=signed.id if signed else None,
+        ))
+    from_status = agreement.status
+    agreement.renewal_round = term_number
+    agreement.partner_input_required = False
+    agreement.approved_at = agreement.approved_by_name = agreement.approved_doc_modified_at = None
+    if agreement.template_copy_doc_id:
+        # The signed term's Doc is kept in AgreementTerm.doc_id. The fresh copy
+        # for redrafting is made in the background (drive_setup.py); until then
+        # the agreement has no Doc, so nothing can reopen the signed one. The
+        # caller commits and then calls drive_setup.start().
+        drive_setup.queue(agreement, agreement.template_copy_doc_id)
+    agreement.status = "draft_generated"
+    db.add(WorkflowEvent(
+        agreement_id=agreement.id, from_stage=from_status, to_stage="draft_generated", action="renewal_started",
+        comment=f"Renewal {term_number}: redraft with the partner, then submit to Linkages.", actor_id=user.id,
+    ))
+
+
+def renewal_window_open(agreement: Agreement, today: date | None = None) -> bool:
+    """The last six months of a signed term, and after it has expired, until
+    the record is archived: when the renewal question is open."""
+    if agreement.status == "expired":
+        return True
+    if agreement.status != "fully_executed" or not agreement.end_date:
+        return False
+    return (today or date.today()) >= agreement.end_date - relativedelta(months=6)
+
+
+def financial_year_bounds(start_year: int) -> tuple[date, date]:
+    """JKUAT's financial year runs July to June: 2025 means 1 July 2025 to
+    30 June 2026."""
+    return date(start_year, 7, 1), date(start_year + 1, 6, 30)
+
+
 def list_agreements(
     db: Session,
     user: User,
@@ -666,8 +790,23 @@ def list_agreements(
     search: str | None,
     status_filter: str | None,
     department: str | None,
+    partnership_category: str | None,
+    agreement_instrument: str | None,
+    partner_type: str | None,
+    country_code: str | None,
+    region: str | None,
+    partner_id: int | None,
+    expiry_from: date | None,
+    expiry_to: date | None,
+    researcher_id: int | None = None,
+    financial_year: int | None = None,
 ):
     stmt = scoped_query(user)
+    if researcher_id:
+        stmt = stmt.where(Agreement.researcher_id == researcher_id)
+    if financial_year:
+        first, last = financial_year_bounds(financial_year)
+        stmt = stmt.where(Agreement.start_date >= first, Agreement.start_date <= last)
     if search:
         pattern = f"%{search.strip()}%"
         stmt = stmt.where(
@@ -681,7 +820,33 @@ def list_agreements(
         stmt = stmt.where(Agreement.status.in_(statuses)) if len(statuses) > 1 else stmt.where(Agreement.status == statuses[0])
     if department:
         stmt = stmt.where(Agreement.department == department)
-    return db.scalars(stmt.order_by(Agreement.updated_at.desc())).all()
+    if partnership_category:
+        stmt = stmt.where(Agreement.partnership_category == partnership_category)
+    if agreement_instrument:
+        stmt = stmt.where(Agreement.agreement_instrument == agreement_instrument)
+    if partner_type:
+        stmt = stmt.where(Agreement.partner.has(Partner.partner_type == partner_type))
+    if country_code:
+        stmt = stmt.where(Agreement.partner.has(Partner.country_code == country_code))
+    if region:
+        stmt = stmt.where(Agreement.partner.has(Partner.region == region))
+    if partner_id:
+        stmt = stmt.where(Agreement.partner_id == partner_id)
+    if expiry_from:
+        stmt = stmt.where(Agreement.end_date >= expiry_from)
+    if expiry_to:
+        stmt = stmt.where(Agreement.end_date <= expiry_to)
+    rows = db.scalars(stmt.order_by(Agreement.updated_at.desc())).all()
+    visible = []
+    for row in rows:
+        item = AgreementListOut.model_validate(row)
+        item.renewal_window_open = renewal_window_open(row)
+        if user.role == "researcher":
+            item.classification_note = None  # internal to Linkages
+        if user.role in EXECUTIVE_ROLES:
+            item.template_copy_url = None
+        visible.append(item)
+    return visible
 
 
 def create_agreement(db: Session, user: User, payload: AgreementCreate, request: Request) -> AgreementDetailOut:
@@ -692,6 +857,33 @@ def create_agreement(db: Session, user: User, payload: AgreementCreate, request:
     partner = db.get(Partner, payload.partner_id)
     if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
+    clearance = db.get(PartnerClearanceRequest, payload.clearance_request_id) if payload.clearance_request_id else None
+    if not clearance or clearance.status != "approved" or clearance.requester_id != user.id or clearance.matched_partner_id != partner.id:
+        raise HTTPException(status_code=409, detail="An approved Partner & Collaboration Clearance is required before creating an agreement draft")
+    if clearance.title.strip() != payload.title.strip():
+        raise HTTPException(status_code=409, detail="Use the agreement title approved in the clearance request")
+    blocking = db.scalar(
+        select(Agreement.id).where(
+            Agreement.partner_id == partner.id,
+            Agreement.status.in_({"draft_generated", "linkages_admin_review", "director_linkages_review", "legal_review", "returned_to_researcher", "approved_for_signing", "awaiting_signatures", "fully_executed"}),
+        ).limit(1)
+    )
+    exception = None
+    if payload.relationship_exception_id:
+        exception = db.get(RelationshipException, payload.relationship_exception_id)
+        if not exception or exception.status != "approved" or exception.requester_id != user.id or exception.partner_id != partner.id:
+            raise HTTPException(status_code=409, detail="The relationship exception is not a valid approval for this partner")
+        if (
+            exception.title.strip() != payload.title.strip()
+            or exception.agreement_instrument.strip() != payload.document_type.strip()
+            or exception.department.strip() != payload.department.strip()
+        ):
+            raise HTTPException(status_code=409, detail="Use the title, template and department approved in the relationship exception")
+    # A clearance approved by the Director is the decision record for an
+    # additional relationship with a known partner.  Do not require the
+    # legacy relationship-exception record as well.
+    if blocking and not (exception or clearance):
+        raise HTTPException(status_code=409, detail="JKUAT already has an active or pending relationship with this partner. Request Linkages guidance before starting another agreement.")
     if payload.end_date <= payload.start_date:
         raise HTTPException(status_code=400, detail="End date must be after the start date")
 
@@ -705,8 +897,8 @@ def create_agreement(db: Session, user: User, payload: AgreementCreate, request:
         raise HTTPException(status_code=400, detail=f"No active template exists for {payload.document_type}")
     if not template.master_doc_id:
         raise HTTPException(status_code=400, detail="The active template is not linked to a Google Doc")
-    if not partner.contact_email:
-        raise HTTPException(status_code=400, detail="The selected partner has no contact email on file")
+    if not payload.drafting_contact_email:
+        raise HTTPException(status_code=400, detail="Provide the contact email that should receive access to the drafting document")
 
     # Structured intake fields still gate Submit (spec Section 4's "trust-based
     # confirmation") even though they're no longer merged into a document —
@@ -727,9 +919,13 @@ def create_agreement(db: Session, user: User, payload: AgreementCreate, request:
     values.setdefault("start_date", payload.start_date.isoformat())
     values.setdefault("end_date", payload.end_date.isoformat())
     values.setdefault("researcher_name", user.full_name)
-    missing = sorted(item.field_name for item in definitions if item.required and not str(values.get(item.field_name, "")).strip())
-    if missing:
-        raise HTTPException(status_code=400, detail=f"Missing required form fields: {', '.join(missing)}")
+    # Clearance-first intake deliberately creates the live draft before the
+    # researcher completes its document-specific fields.  Those details are
+    # completed in the controlled drafting document, not re-entered here.
+
+    # The Researcher chose this partner and, for a new one, its type. Linkages
+    # confirmed the type in the registry, so the agreement starts with it.
+    category = next((label for label in (partner.partner_type, clearance.proposed_type) if _is_partner_category(db, label)), None)
 
     agreement = Agreement(
         title=payload.title,
@@ -737,58 +933,38 @@ def create_agreement(db: Session, user: User, payload: AgreementCreate, request:
         partner_id=payload.partner_id,
         researcher_id=user.id,
         status="draft_generated",
+        agreement_instrument=payload.document_type,
+        partnership_category=category,
+        relationship_exception_id=exception.id if exception else None,
+        clearance_request_id=clearance.id,
         start_date=payload.start_date,
         end_date=payload.end_date,
+        term_months=payload.term_months,
+        drafting_contact_name=payload.drafting_contact_name,
+        drafting_contact_email=str(payload.drafting_contact_email),
     )
     db.add(agreement)
     db.flush()
+    if exception:
+        exception.status = "used"
+        exception.created_agreement_id = agreement.id
+    clearance.status = "used"
+    clearance.created_agreement_id = agreement.id
+    resolve_clearance_notifications(db, clearance.id)
 
-    # GOOGLE_DOCS_DRAFTING_BRIEF.md Section 5.1: copy the master template via
-    # the Drive API (the master itself is never touched) and grant the
-    # researcher + the external partner writer access on the copy. No
-    # AgreementVersion is created here — drafting-stage content lives only in
-    # the live Google Doc; Accord 360 stores just the access grants below.
-    doc_id: str | None = None
-    created_documents_folder_id: str | None = None
-    try:
-        # A new agreement keeps its live draft, signed scan and eventual
-        # progress Sheet together. Older agreements remain compatible: their
-        # folder is created lazily on the first later document operation.
-        documents_folder_id = agreement.signed_documents_folder_id
-        if settings.signed_documents_use_google_drive and not documents_folder_id:
-            documents_folder_id = google_drive.create_folder(
-                _signed_documents_folder_name(agreement), AGREEMENT_DOCUMENTS_ROOT_FOLDER_ID,
-            )
-            agreement.signed_documents_folder_id = documents_folder_id
-            created_documents_folder_id = documents_folder_id
-        doc_id = google_drive.copy_template(
-            template.master_doc_id,
-            name=f"{payload.title} — {partner.name}",
-            parent_id=documents_folder_id,
-        )
-        agreement.template_copy_doc_id = doc_id
-        agreement.template_copy_url = google_drive.doc_url(doc_id)
-        reconcile_drive_access(db, agreement, target_status="draft_generated")
-    except DriveError as exc:
-        if doc_id:
-            try:
-                google_drive.trash_file(doc_id)
-            except DriveError:
-                # Preserve the original error; the cleanup failure is logged
-                # by the wrapper so an operator can remove the orphaned copy.
-                pass
-        if created_documents_folder_id:
-            try:
-                google_drive.trash_file(created_documents_folder_id)
-            except DriveError:
-                pass
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    # GOOGLE_DOCS_DRAFTING_BRIEF.md Section 5.1: copy the master template and
+    # share the copy with the Researcher and the partner. That takes several
+    # slow Drive calls, so it runs in the background (drive_setup.py) and the
+    # agreement page opens straight away, showing the Doc being prepared.
+    drive_setup.queue(agreement, template.master_doc_id)
 
     audit(db, user, "create_agreement", "agreement", agreement.id, request, new_value=agreement.title)
     # Linkages is deliberately NOT notified here — only once the Researcher
     # explicitly hits Submit (the new "submit" transition) after the partner
     # has finished editing. See GOOGLE_DOCS_DRAFTING_BRIEF.md Section 5.1 step 6.
     db.commit()
+    drive_setup.start(agreement.id)
+    db.expire_all()
     return get_agreement_detail(db, user, agreement.id)
 
 
@@ -804,15 +980,36 @@ def get_agreement_detail(db: Session, user: User, agreement_id: int) -> Agreemen
     if not can_view_agreement(user, agreement):
         raise HTTPException(status_code=404, detail="Agreement not found")
     result = AgreementDetailOut.model_validate(agreement)
+    result.renewal_window_open = renewal_window_open(agreement)
+    result.can_edit_committee = can_edit_committee(user, agreement)
     actions = available_actions(user, agreement)
     # Only Linkages acts on the "changed after approval" check, so only their
     # page load pays for the live Drive call.
-    if user.role == "linkages":
+    if user.role in LINKAGES_OFFICE_ROLES:
         result.doc_modified_after_approval = _doc_changed_since_approval(agreement)
     if agreement.status in SEND_BACK_TO_LEGAL_STATUSES and result.doc_modified_after_approval is not True:
-        actions = [item for item in actions if item != "send_to_legal"]
+        actions = [item for item in actions if item not in {"send_to_legal", "request_legal_rereview"}]
     result.available_actions = actions
+    if user.role in EXECUTIVE_ROLES:
+        # Executive oversight is read-only and document-free.
+        result.template_copy_url = None
+        result.available_actions = []
+        result.can_edit_committee = False
+    if user.role == "researcher":
+        result.classification_note = None
+        for event in result.workflow_events:
+            if event.action not in RESEARCHER_VISIBLE_NOTES:
+                event.comment = None
     return result
+
+
+def _is_partner_category(db: Session, label: str | None) -> bool:
+    """Agreements are categorised with the partner types, so there is one list."""
+    return bool(label) and label != "Unclassified" and db.scalar(select(ReferenceData.id).where(
+        ReferenceData.category == "partner_type",
+        ReferenceData.label == label,
+        ReferenceData.is_active.is_(True),
+    ).limit(1)) is not None
 
 
 def update_agreement(db: Session, user: User, agreement_id: int, payload: AgreementUpdate, request: Request) -> AgreementDetailOut:
@@ -826,8 +1023,32 @@ def update_agreement(db: Session, user: User, agreement_id: int, payload: Agreem
         disallowed = set(changes) - RESEARCHER_EDIT_FIELDS
         if disallowed:
             raise HTTPException(status_code=403, detail=f"Researchers cannot update: {', '.join(sorted(disallowed))}")
+    classification_fields = {"partnership_category", "classification_note"}
+    if classification_fields & set(changes) and user.role != "linkages_admin":
+        raise HTTPException(status_code=403, detail="Only Linkages Admin can classify an agreement")
+    if "partnership_category" in changes:
+        category = (changes["partnership_category"] or "").strip()
+        if not category:
+            raise HTTPException(status_code=400, detail="A partnership category is required")
+        if not _is_partner_category(db, category):
+            raise HTTPException(status_code=400, detail="Choose an active partnership category")
+        changes["partnership_category"] = category
+        agreement.classified_by_id = user.id
+        agreement.classified_at = utc_now()
 
+    if changes.get("title") is not None:
+        changes["title"] = changes["title"].strip()
+    for field in ("title", "department", "start_date", "end_date", "term_months"):
+        if field in changes and not changes[field]:
+            raise HTTPException(status_code=400, detail=f"{field.replace('_', ' ').capitalize()} cannot be empty")
+    if changes.get("department") and changes["department"] != agreement.department:
+        try:
+            changes["department"] = require_school(db, changes["department"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     start_date = changes.get("start_date", agreement.start_date)
+    if "term_months" in changes:
+        changes["end_date"] = start_date + relativedelta(months=changes["term_months"])
     end_date = changes.get("end_date", agreement.end_date)
     if start_date and end_date and end_date <= start_date:
         raise HTTPException(status_code=400, detail="End date must be after the start date")
@@ -859,21 +1080,52 @@ def transition_agreement(db: Session, user: User, agreement_id: int, payload: Tr
     to_status, allowed_roles = transition
     if user.role not in allowed_roles:
         raise HTTPException(status_code=403, detail=f"Role '{user.role}' cannot perform '{payload.action}'")
+    if payload.action == "archive" and agreement.renewal_state != "renewal_declined":
+        raise HTTPException(status_code=409, detail="Archive this agreement after the Director has decided not to renew it")
     if payload.action == "mark_fully_executed":
         raise HTTPException(status_code=409, detail="Upload the final signed scan to complete execution")
-    if payload.action in {"submit", "resubmit"} and agreement.researcher_id != user.id:
+    if payload.action in {"submit", "resubmit", "withdraw"} and agreement.researcher_id != user.id:
         raise HTTPException(status_code=403, detail="Only the agreement's Researcher can submit it")
+    if agreement.drive_status != "ready" and payload.action not in {"withdraw", "close"}:
+        raise HTTPException(status_code=409, detail="The Google Doc is still being prepared. Try again once it is ready.")
 
     if payload.action == "start_signing" and agreement.template_copy_doc_id:
         _ensure_signing_copy_unchanged(agreement)
-    sending_back_to_legal = payload.action == "send_to_legal" and agreement.status in SEND_BACK_TO_LEGAL_STATUSES
+    sending_back_to_legal = payload.action in {"send_to_legal", "request_legal_rereview"} and agreement.status in SEND_BACK_TO_LEGAL_STATUSES
     if sending_back_to_legal and _doc_changed_since_approval(agreement) is not True:
         raise HTTPException(
             status_code=409,
             detail="The Google Doc has not changed since Legal approval, so it does not need another Legal review.",
         )
+    if payload.action == "submit_to_director" and not agreement.partnership_category:
+        raise HTTPException(status_code=409, detail="Classify the partnership before submitting it to the Director")
+    if payload.action == "submit_to_director" and not agreement.classified_by_id:
+        # Submitting without changing the category is Linkages confirming it.
+        agreement.classified_by_id = user.id
+        agreement.classified_at = utc_now()
+    if payload.action in {"return_to_researcher", "return_to_linkages_admin"} and not (payload.comment or "").strip():
+        raise HTTPException(status_code=400, detail="A return comment is required")
+    if payload.action == "resubmit" and not (payload.comment or "").strip():
+        raise HTTPException(status_code=400, detail="Tell Linkages briefly what you changed")
+    if payload.action in {"withdraw", "close"} and not (payload.comment or "").strip():
+        raise HTTPException(status_code=400, detail="Give the reason this agreement is being stopped")
+    if payload.partner_input_required and payload.action != "return_to_researcher":
+        raise HTTPException(status_code=400, detail="Partner input can only be requested when returning to the Researcher")
+    if payload.partner_input_required and not agreement.drafting_contact_email:
+        raise HTTPException(status_code=409, detail="This agreement has no partner contact to give access to")
 
+    stopping_renewal = payload.action in {"withdraw", "close"} and agreement.renewal_round > 0
+    if stopping_renewal:
+        # Only the renewal stops. The signed term carries on (or has ended)
+        # and will not be renewed, so M&E archives it once it ends.
+        to_status = "expired" if agreement.end_date < date.today() else "fully_executed"
     from_status = agreement.status
+    # Decided afresh on every hand-off, and read by the access policy below.
+    agreement.partner_input_required = payload.partner_input_required
+    if payload.action in {"withdraw", "close"} and agreement.drive_status != "ready":
+        drive_setup.cancel(agreement)
+    if stopping_renewal:
+        _return_to_current_term(db, agreement)
     # Reconcile Drive before changing local status. If Drive fails, the
     # exception leaves the status untouched and the action can be retried.
     if agreement.template_copy_doc_id:
@@ -898,56 +1150,79 @@ def transition_agreement(db: Session, user: User, agreement_id: int, payload: Tr
     if to_status == "archived":
         agreement.archived = True
 
-    db.add(
-        WorkflowEvent(
-            agreement_id=agreement.id,
-            from_stage=from_status,
-            to_stage=to_status,
-            action=payload.action,
-            comment=(payload.comment or "").strip() or None,
-            actor_id=user.id,
-        )
+    comment = (payload.comment or "").strip()
+    event = WorkflowEvent(
+        agreement_id=agreement.id,
+        from_stage=from_status,
+        to_stage=to_status,
+        action=payload.action,
+        comment=comment or None,
+        actor_id=user.id,
     )
+    db.add(event)
+    db.flush()
+    if payload.partner_input_required:
+        audit(db, user, "partner_edit_access_restored", "agreement", agreement.id, request, new_value=agreement.drafting_contact_email)
     audit(db, user, f"transition_{payload.action}", "agreement", agreement.id, request, old_value=from_status, new_value=to_status)
 
     event_by_action = {
-        "submit": ("agreement.submitted", "Agreement submitted for Linkages review", "action_required", "info", True, {"linkages"}),
+        "submit": ("agreement.submitted", "Agreement submitted for Linkages Admin review", "action_required", "info", True, {"linkages_admin"}),
+        "submit_to_director": ("agreement.submitted_to_director", "Director approval required", "action_required", "info", True, {"director_linkages"}),
         "send_to_legal": ("agreement.sent_to_legal", "Legal review required", "action_required", "info", True, {"legal"}),
-        "return_to_linkages": ("agreement.returned_to_linkages", "Agreement returned to Linkages", "action_required", "warning", True, {"linkages"}),
+        "request_legal_rereview": ("agreement.legal_rereview_requested", "Director review required", "action_required", "warning", True, {"director_linkages"}),
+        "return_to_linkages_admin": ("agreement.returned_to_linkages_admin", "Agreement returned to Linkages Admin", "action_required", "warning", True, {"linkages_admin"}),
         "return_to_researcher": ("agreement.returned_to_researcher", "Agreement returned for corrections", "action_required", "warning", True, set()),
-        "resubmit": ("agreement.resubmitted", "Agreement resubmitted for Linkages review", "action_required", "info", True, {"linkages"}),
-        "approve": ("agreement.approved", "Agreement approved — begin signing", "action_required", "success", True, {"linkages"}),
+        "resubmit": ("agreement.resubmitted", "Agreement resubmitted for Linkages Admin review", "action_required", "info", True, {"linkages_admin"}),
+        "approve": ("agreement.approved", "Agreement approved — begin signing", "action_required", "success", True, LINKAGES_OFFICE_ROLES),
         "start_signing": ("agreement.signing_started", "Signing has started", "status_update", "info", False, set()),
-        "renew": ("agreement.renewed", "Agreement renewed", "status_update", "success", False, {"linkages"}),
         "archive": ("agreement.archived", "Agreement archived", "status_update", "info", False, {"me"}),
+        "withdraw": ("agreement.withdrawn", "Agreement withdrawn by the Researcher", "status_update", "warning", False,
+                     {"linkages_admin"} | ({"director_linkages"} if from_status == "director_linkages_review" else set()) | ({"legal"} if from_status == "legal_review" else set())),
+        "close": ("agreement.closed", "Agreement closed by Linkages", "status_update", "warning", False, set()),
     }
     event_type, title, category, severity, requires_action, roles = event_by_action[payload.action]
     message = f"{agreement.title}: {user.full_name} completed '{payload.action.replace('_', ' ')}'."
     if requires_action:
         message += " Open the agreement and complete the next review step."
-    if payload.action == "return_to_researcher":
+    if payload.action in RESEARCHER_VISIBLE_NOTES and comment:
+        message = f"{agreement.title}: {comment}"
+    # One notification per hand-off: the same step can happen again after a
+    # return, and that must be announced again.
+    dedupe_key = f"{event_type}:{agreement.id}:{event.id}"
+    if payload.action in {"return_to_researcher", "close"}:
         notify_user(db, agreement.researcher, title, message, agreement.id, severity,
                     event_type=event_type, category=category, severity=severity, actor=user,
-                    requires_action=True, dedupe_key=f"{event_type}:{agreement.id}")
-    elif payload.action == "start_signing":
-        notify_user(db, agreement.researcher, title, message, agreement.id, severity,
-                    event_type=event_type, category=category, severity=severity, actor=user,
-                    requires_action=False, dedupe_key=f"{event_type}:{agreement.id}")
+                    requires_action=payload.action == "return_to_researcher", dedupe_key=dedupe_key)
     elif payload.action == "archive":
         for recipient in db.scalars(select(User).where(User.role == "me", User.is_active.is_(True), User.id != user.id)).all():
             notify_user(db, recipient, title, message, agreement.id, severity,
                         event_type=event_type, category=category, severity=severity, actor=user,
-                        requires_action=False, dedupe_key=f"{event_type}:{agreement.id}:{recipient.id}")
+                        requires_action=False, dedupe_key=f"{dedupe_key}:{recipient.id}")
     else:
         notify_roles(db, roles, title, message, agreement.id, severity,
                      event_type=event_type, category=category, severity=severity, actor=user,
-                     requires_action=requires_action, dedupe_key=f"{event_type}:{agreement.id}")
+                     requires_action=requires_action, dedupe_key=dedupe_key)
+    if payload.action in RESEARCHER_PROGRESS:
+        progress_title, progress_text = RESEARCHER_PROGRESS[payload.action]
+        notify_user(db, agreement.researcher, progress_title, progress_text.format(title=agreement.title), agreement.id, "info",
+                    event_type=f"agreement.progress.{payload.action}", category="status_update", severity="info", actor=user,
+                    requires_action=False, dedupe_key=f"progress:{agreement.id}:{event.id}")
+    if to_status in STOPPED_STATUSES or stopping_renewal:
+        # Nothing is left for anyone to do on a stopped agreement.
+        resolve_notifications(db, agreement_id=agreement.id)
+    if stopping_renewal:
+        notify_roles(db, {"me"}, "Renewal stopped",
+                     f"{agreement.title}: the renewal was stopped. Archive it after the current term ends on {agreement.end_date:%d %B %Y}."
+                     if to_status == "fully_executed" else f"{agreement.title}: the renewal was stopped and the agreement has ended. Archive it.",
+                     agreement.id, "warning", event_type="agreement.ready_to_archive" if to_status == "expired" else "agreement.renewal_declined",
+                     category="action_required" if to_status == "expired" else "status_update", severity="warning", actor=user,
+                     requires_action=to_status == "expired", dedupe_key=f"renewal-stopped:{agreement.id}:{event.id}")
     # Completing a transition resolves the prior open task for this agreement.
     resolve_notifications(
         db, agreement_id=agreement.id,
         event_types={
-            "agreement.submitted", "agreement.sent_to_legal", "agreement.returned_to_linkages",
-            "agreement.returned_to_researcher", "agreement.resubmitted", "agreement.approved",
+            "agreement.submitted", "agreement.submitted_to_director", "agreement.sent_to_legal", "agreement.legal_rereview_requested", "agreement.returned_to_linkages_admin",
+            "agreement.returned_to_researcher", "agreement.resubmitted", "agreement.approved", "agreement.renewal_approved",
         } - {event_type},
     )
     db.commit()
@@ -976,6 +1251,7 @@ def add_agreement_version(
     content_type: str | None = None,
     file_size: int | None = None,
     storage_provider: str = "local",
+    term_number: int = 1,
 ) -> AgreementVersion:
     """Create a new AgreementVersion, enforcing the two Section 2.6 invariants:
 
@@ -987,7 +1263,10 @@ def add_agreement_version(
     endpoints; it is not itself exposed over HTTP in Phase 1.
     """
     existing_final = db.scalar(
-        select(AgreementVersion).where(AgreementVersion.agreement_id == agreement.id, AgreementVersion.is_final.is_(True))
+        select(AgreementVersion).where(
+            AgreementVersion.agreement_id == agreement.id, AgreementVersion.is_final.is_(True),
+            AgreementVersion.term_number == term_number,
+        )
     )
     if existing_final is not None:
         raise ValueError("This agreement already has a final version; no further versions can be created")
@@ -1002,6 +1281,7 @@ def add_agreement_version(
         uploaded_by_id=uploaded_by.id,
         status_at_time=agreement.status,
         is_final=is_final,
+        term_number=term_number,
     )
     db.add(version)
     db.flush()
@@ -1030,7 +1310,7 @@ def upload_final_signed_document(
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
     ensure_can_view_agreement(user, agreement)
-    if user.role != "linkages":
+    if user.role not in LINKAGES_OFFICE_ROLES:
         raise HTTPException(status_code=403, detail="Only Linkages can upload the final signed document")
     if agreement.status != "awaiting_signatures":
         raise HTTPException(status_code=409, detail="This agreement is not awaiting a signed document upload")
@@ -1125,7 +1405,7 @@ def upload_final_signed_document(
         add_agreement_version(
             db, agreement, file=stored_name, uploaded_by=user, is_final=True,
             original_filename=safe_original[:255], content_type=expected_type, file_size=len(content),
-            storage_provider=storage_provider,
+            storage_provider=storage_provider, term_number=agreement.renewal_round + 1,
         )
     except ValueError:
         db.rollback()
@@ -1136,6 +1416,30 @@ def upload_final_signed_document(
         cleanup_uploaded_document()
         raise HTTPException(status_code=500, detail="The signed agreement could not be recorded") from exc
     agreement.status = "fully_executed"
+    renewed = agreement.renewal_round > 0
+    if renewed:
+        # The new term follows on from the current one without a gap, or
+        # starts today if the current term has already ended.
+        previous_length = agreement.end_date - agreement.start_date
+        start = max(utc_now().date(), agreement.end_date + relativedelta(days=1))
+        agreement.start_date = start
+        agreement.end_date = start + (relativedelta(months=agreement.term_months) if agreement.term_months else previous_length)
+        agreement.renewal_state = None
+        signed = db.scalar(select(AgreementVersion).where(
+            AgreementVersion.agreement_id == agreement.id, AgreementVersion.is_final.is_(True),
+            AgreementVersion.term_number == agreement.renewal_round + 1,
+        ))
+        db.add(AgreementTerm(
+            agreement_id=agreement.id, number=agreement.renewal_round + 1, start_date=agreement.start_date,
+            end_date=agreement.end_date, doc_id=agreement.template_copy_doc_id, signed_version_id=signed.id if signed else None,
+        ))
+    # The agreement duration is agreed during intake, but it starts only once
+    # Linkages uploads the final signed copy. Legacy records without an
+    # explicit term retain their recorded dates.
+    elif agreement.term_months:
+        activation_date = utc_now().date()
+        agreement.start_date = activation_date
+        agreement.end_date = activation_date + relativedelta(months=agreement.term_months)
     # This is the only runtime write site for expiry_alert_date. Renewal
     # semantics remain the explicit Phase 1 TODO and are not inferred here.
     agreement.expiry_alert_date = agreement.end_date - relativedelta(months=6)
@@ -1146,12 +1450,12 @@ def upload_final_signed_document(
             from_stage=from_status,
             to_stage=agreement.status,
             action="upload_final_signed_scan",
-            comment="Linkages uploaded the final signed scan.",
+            comment=f"Linkages uploaded the re-signed copy. Term {agreement.renewal_round + 1} runs to {agreement.end_date:%d %B %Y}." if renewed else "Linkages uploaded the final signed scan.",
             actor_id=user.id,
         )
     )
     audit(db, user, "upload_final_signed_document", "agreement", agreement.id, request, old_value=from_status, new_value=agreement.status)
-    notification_title = "Agreement fully executed"
+    notification_title = "Agreement renewed" if renewed else "Agreement fully executed"
     notification_message = f"{agreement.title}: {user.full_name} uploaded the final signed scan."
     notify_roles(
         db, {"legal", "me"}, notification_title, notification_message, agreement.id, "success",
@@ -1163,6 +1467,7 @@ def upload_final_signed_document(
         notify_user(db, researcher, notification_title, notification_message, agreement.id, "success",
                     event_type="agreement.fully_executed", category="status_update", severity="success", actor=user,
                     requires_action=False, dedupe_key=f"agreement.fully_executed:{agreement.id}:researcher")
+    request_committee(db, agreement, user)
     resolve_notifications(db, agreement_id=agreement.id, event_types={"agreement.signing_started", "agreement.approved"})
     try:
         db.commit()
@@ -1214,7 +1519,7 @@ def export_signing_copy(db: Session, user: User, agreement_id: int, output_forma
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
     ensure_can_view_agreement(user, agreement)
-    if user.role != "linkages":
+    if user.role not in LINKAGES_OFFICE_ROLES:
         raise HTTPException(status_code=403, detail="Only Linkages can export the signing copy")
     if agreement.status not in {"approved_for_signing", "awaiting_signatures"}:
         raise HTTPException(status_code=409, detail="A signing copy is only available after Legal approval")
@@ -1331,13 +1636,15 @@ def create_progress_submission(db: Session, user: User, agreement_id: int, paylo
     existing = db.scalar(select(ProgressSubmission).where(ProgressSubmission.idempotency_key == payload.idempotency_key))
     if existing:
         return existing
+    from .progress_schedule import ensure_reportable_period, resolve_period_reminders
+    period = ensure_reportable_period(agreement, payload.reporting_period)
     workspace = db.scalar(select(ProgressWorkspace).where(ProgressWorkspace.agreement_id == agreement_id))
     if not workspace or workspace.status != "ready" or not workspace.spreadsheet_file_id:
         raise HTTPException(status_code=409, detail="The agreement progress Sheet is not ready")
     # The first submission is the access hand-off. Later submissions reuse the
     # stored grants and never re-list or re-share the Sheet.
     try:
-        for role in ("linkages", "me"):
+        for role in (*LINKAGES_OFFICE_ROLES, "me"):
             for email in _staff_emails(db, role):
                 _grant_drive_access(
                     db, agreement, role=role, email=email, drive_role="reader",
@@ -1359,11 +1666,11 @@ def create_progress_submission(db: Session, user: User, agreement_id: int, paylo
         raise HTTPException(status_code=502, detail=f"Could not capture the progress Sheet: {exc}") from exc
     previous = db.scalar(select(func.max(ProgressSubmission.sequence_number)).where(
         ProgressSubmission.agreement_id == agreement_id,
-        ProgressSubmission.reporting_period == payload.reporting_period.strip(),
+        ProgressSubmission.reporting_period == period,
     )) or 0
     submission = ProgressSubmission(
         agreement_id=agreement_id, workspace_id=workspace.id,
-        reporting_period=payload.reporting_period.strip(), sequence_number=previous + 1,
+        reporting_period=period, sequence_number=previous + 1,
         submitted_by_id=user.id, note=(payload.note or "").strip() or None,
         spreadsheet_modified_time=metadata.get("modifiedTime"), snapshot_storage_key=snapshot_key,
         status="submitted", idempotency_key=payload.idempotency_key,
@@ -1371,10 +1678,11 @@ def create_progress_submission(db: Session, user: User, agreement_id: int, paylo
     db.add(submission)
     db.flush()
     audit(db, user, "progress_submitted", "progress_submission", submission.id, request, new_value=submission.reporting_period)
+    resolve_period_reminders(db, agreement.id, period)
     title = "New progress update submitted"
     message = f"{user.full_name} submitted {submission.reporting_period}, submission {submission.sequence_number} for {agreement.title}."
     notify_roles(
-        db, {"linkages", "me"}, title, message, agreement.id, "info",
+        db, {*LINKAGES_OFFICE_ROLES, "me"}, title, message, agreement.id, "info",
         event_type="progress.submitted", category="status_update", severity="info", actor=user,
         action_url=f"/agreements/{agreement.id}?tab=progress&submission={submission.id}",
         requires_action=False, dedupe_key=f"progress.submitted:{submission.id}",
@@ -1385,7 +1693,7 @@ def create_progress_submission(db: Session, user: User, agreement_id: int, paylo
 
 
 def list_progress_submissions(db: Session, user: User, agreement_id: int | None = None) -> list[ProgressSubmission]:
-    if user.role not in {"researcher", "linkages", "me"}:
+    if user.role not in {"researcher", *LINKAGES_OFFICE_ROLES, "me"}:
         raise HTTPException(status_code=403, detail="You are not allowed to view progress submissions")
     statement = select(ProgressSubmission).options(selectinload(ProgressSubmission.submitted_by)).order_by(ProgressSubmission.submitted_at.desc())
     if agreement_id is not None:
@@ -1427,4 +1735,6 @@ def get_agreement_for_version(db: Session, user: User, agreement_id: int, versio
     if not version:
         raise HTTPException(status_code=404, detail="Agreement version not found")
     ensure_can_view_agreement(user, version.agreement)
+    if user.role in EXECUTIVE_ROLES:
+        raise HTTPException(status_code=403, detail="Executive oversight does not include agreement documents")
     return version

@@ -1,4 +1,5 @@
-import { humanize } from "./format.js";
+import { partnerTypeLabel } from "./partnerTypes.js";
+import { humanize, parseServerDate } from "./format.js";
 
 const BACKEND_STAGE_TO_CANONICAL = {
   initiation: "draft_documents",
@@ -35,7 +36,7 @@ const COLOR_RISK = {
 };
 
 function toDate(value) {
-  const date = value ? new Date(value) : null;
+  const date = value ? parseServerDate(value) : null;
   return date && !Number.isNaN(date.getTime()) ? date : null;
 }
 
@@ -80,10 +81,15 @@ export function normalizePartner(partner) {
     id: Number(partner.id),
     institution_type: partner.partner_type,
     verification_status: partner.status,
-    region: partner.country,
-    website: "",
+    region: partner.region || "",
+    website: partner.website || "",
+    aliases: partner.aliases || "",
     researcher_name: null,
-    active_agreements: null
+    total_agreements: Number(partner.total_agreements || 0),
+    active_agreements: Number(partner.active_agreements || 0),
+    pipeline_agreements: Number(partner.pipeline_agreements || 0),
+    pending_clearance_requests: Number(partner.pending_clearance_requests || 0),
+    agreement_instruments: partner.agreement_instruments || []
   };
 }
 
@@ -123,10 +129,15 @@ export function normalizeAgreementList(item) {
     ...item,
     id: Number(item.id),
     reference: item.reference_number,
+    agreement_type: item.agreement_instrument || item.agreement_type || "Unspecified",
     partner_id: item.partner?.id ? Number(item.partner.id) : null,
     partner_name: item.partner?.name || "Unknown partner",
+    partner_type: item.partner?.partner_type || "Unclassified",
+    partner_type_label: partnerTypeLabel(item.partner?.partner_type, item.partner?.industry_domain),
+    partner_country: item.partner?.country || "Not classified",
+    partner_region: item.partner?.region || "",
     initiator_id: item.initiator?.id ? Number(item.initiator.id) : null,
-    initiator_name: item.initiator?.full_name || item.owner?.full_name || "Unknown initiator",
+    initiator_name: item.initiator?.full_name || item.owner?.full_name || item.researcher?.full_name || "Not recorded",
     researcher_id: item.researcher?.id ? Number(item.researcher.id) : null,
     researcher_name: item.researcher?.full_name || null,
     stage,
@@ -170,6 +181,7 @@ export function normalizeAgreementDetail(item) {
     original_filename: version.original_filename || null,
     content_type: version.content_type || null,
     byte_size: Number(version.byte_size ?? version.file_size ?? 0) || 0,
+    term_number: Number(version.term_number || 1),
     file: version.file,
     type: version.is_final ? "final_signed" : "agreement_draft",
     version: version.status_at_time,
@@ -218,6 +230,8 @@ export function normalizeAgreementDetail(item) {
     partner_liaison_name: item.partner_liaison,
     documents,
     versions: agreementVersions,
+    committee_members: item.committee_members || [],
+    can_edit_committee: Boolean(item.can_edit_committee),
     workflow_events: item.workflow_events || [],
     lifecycle_history: lifecycleHistory,
     deliverables: item.deliverables || [],
@@ -280,15 +294,33 @@ export function normalizeDashboard(workspace, stats) {
       department: item.department,
       status: item.status,
       researcher_name: item.researcher || null,
+      renewal_round: Number(item.renewal_round || 0),
       updated_at: item.updated_at || null,
+      stage_entered_at: item.stage_entered_at || null,
+      stage_age_days: Number.isFinite(item.stage_age_days) ? item.stage_age_days : null,
+      workflow_delayed: Boolean(item.workflow_delayed),
       returned_by_legal: Boolean(item.returned_by_legal)
     })),
+    relationshipQueue: (workspace?.relationship_guidance_queue || []).map((item) => ({
+      ...item,
+      id: Number(item.id),
+      waiting_days: Number(item.waiting_days || 0)
+    })),
+    clearanceQueue: (workspace?.clearance_queue || []).map((item) => ({
+      ...item,
+      id: Number(item.id),
+      waiting_days: Number(item.waiting_days || 0)
+    })),
     byStatus: stats?.by_status || [],
+    portfolio: stats?.portfolio || { instruments: [], matrix: [], by_partner_category: [], by_agreement_instrument: [] },
     monthlyCreated: (stats?.monthly_created || []).map((item) => ({
       ...item,
       label: new Date(`${item.month}-01T00:00:00`).toLocaleDateString(undefined, { month: "short" })
     })),
-    kpiTotals: stats?.kpis || {}
+    kpiTotals: stats?.kpis || {},
+    byDepartment: (stats?.by_department || []).filter((item) => item.name),
+    recentlyExecuted: stats?.recently_executed || [],
+    endingSoon: stats?.ending_soon || []
   };
 }
 

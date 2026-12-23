@@ -24,6 +24,15 @@ def list_templates(
     return service.list_templates(db, document_type)
 
 
+@router.get("/sharing")
+def template_sharing(_: User = Depends(require_roles("linkages_admin"))):
+    """The Google account a master Doc must be shared with (as Editor) before
+    it can be added as a template."""
+    from app.integrations import google_drive
+
+    return {"service_account_email": google_drive.service_account_email()}
+
+
 @router.get("/fields", response_model=list[FieldDefinitionOut])
 def list_field_definitions(
     db: Session = Depends(get_db),
@@ -42,7 +51,7 @@ async def create_template(
     # Linkages' own reference copy, never parsed or rendered by Accord 360.
     file: UploadFile | None = File(default=None),
     db: Session = Depends(get_db),
-    actor: User = Depends(require_roles("linkages")),
+    actor: User = Depends(require_roles("linkages_admin")),
 ):
     try:
         content = await file.read() if file else None
@@ -57,7 +66,7 @@ def activate_template(
     template_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_roles("linkages")),
+    actor: User = Depends(require_roles("linkages_admin")),
 ):
     try:
         return service.activate_template(db, template_id, actor, request)
@@ -72,7 +81,7 @@ def deactivate_template(
     template_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_roles("linkages")),
+    actor: User = Depends(require_roles("linkages_admin")),
 ):
     try:
         return service.deactivate_template(db, template_id, actor, request)

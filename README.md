@@ -89,15 +89,12 @@ Do not deploy the demo credentials. Set `SEED_DEMO_DATA=false`, change `SECRET_K
 After successful authentication, the frontend reads the user's role returned by the API and redirects to the appropriate workspace:
 
 ```text
-researcher         → /champion
-approver           → /approvals
-linkages           → /linkages
-director_linkages  → /linkages
+researcher         → /researcher
+linkages_admin     → /linkages/admin
+director_linkages  → /linkages/director
 legal              → /legal
-dvc                → /dvc
-vc_office          → /signing
 me                 → /monitoring
-executive          → /executive
+dvc_rpe            → /executive   (read-only executive overview)
 admin              → /admin
 auditor            → /audit-workspace
 ```

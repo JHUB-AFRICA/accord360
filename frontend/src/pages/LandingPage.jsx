@@ -17,8 +17,8 @@ const HERO_SLIDE_INTERVAL = 6000;
 
 const agreementTypes = [
   { code: "MoU", title: "Memorandum of Understanding", text: "A broad framework for academic, research or institutional cooperation." },
-  { code: "MoA", title: "Memorandum of Agreement", text: "An operational agreement with defined obligations, resources and measurable commitments." },
-  { code: "CRA", title: "Collaborative Research Agreement", text: "A research framework covering protocols, intellectual property, data and project milestones." }
+  { code: "CRA", title: "Collaborative Research Agreement", text: "A research framework covering protocols, intellectual property, data and project milestones." },
+  { code: "CA", title: "Collaboration Agreement", text: "An operational agreement with defined obligations, resources and measurable commitments." }
 ];
 
 const directorateSupport = [
@@ -98,8 +98,8 @@ export default function LandingPage() {
       </section>
 
       <section id="agreement-types" className="public-section soft-section">
-        <div className="section-heading-public"><span className="section-kicker">Agreement frameworks</span><h2>Supported collaboration instruments</h2><p>Accord360 currently supports the following agreement types.</p></div>
-        <div className="agreement-type-grid">{agreementTypes.map((item) => <article key={item.code}><h3>{item.title}</h3><p>{item.text}</p></article>)}</div>
+        <div className="section-heading-public"><span className="section-kicker">Agreement frameworks</span><h2>Supported collaboration instruments</h2><p>Accord360 currently supports the following agreement types. Anything else is recorded as "Other" and classified by Linkages.</p></div>
+        <div className="agreement-type-grid agreement-type-grid-3">{agreementTypes.map((item) => <article key={item.code}><h3>{item.title}</h3><p>{item.text}</p></article>)}</div>
       </section>
 
       <section id="process" className="public-section">

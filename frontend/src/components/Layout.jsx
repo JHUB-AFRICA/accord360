@@ -38,22 +38,36 @@ const iconMap = {
   review: ClipboardCheck
 };
 
-// Navigation entries below were trimmed per REBUILD_BRIEF.md Section 1 to
-// drop links to removed pages/routes (data-review, scorecards, users, admin,
-// audit) and removed roles (approver, director_linkages, dvc, vc_office,
-// executive, admin, auditor). Keyed by the four Section 2.1 roles.
 const navigation = {
   researcher: [
     ["home", "My agreements", "/researcher"],
     ["new", "Create new agreement", "/agreements/new"],
+    ["review", "Partner clearances", "/clearance-requests"],
     ["notifications", "Notifications", "/notifications"],
     ["help", "Help", "/help"]
   ],
-  linkages: [
-    ["home", "Dashboard", "/linkages"],
+  linkages_admin: [
+    ["home", "Admin dashboard", "/linkages/admin"],
     ["agreements", "All agreements", "/agreements"],
     ["partners", "Partners", "/partners"],
+    ["review", "Partner clearances", "/clearance-requests"],
     ["templates", "Templates", "/templates"],
+    ["monitoring", "Monitoring", "/monitoring"],
+    ["users", "Researchers", "/researchers"],
+    ["audit", "Relationship guidance", "/relationship-exceptions"],
+    ["reports", "Reports", "/reports"],
+    ["notifications", "Notifications", "/notifications"],
+    ["help", "Help", "/help"]
+  ],
+  director_linkages: [
+    ["home", "Director dashboard", "/linkages/director"],
+    ["agreements", "All agreements", "/agreements"],
+    ["partners", "Partners", "/partners"],
+    ["review", "Partner clearances", "/clearance-requests"],
+    ["monitoring", "Monitoring", "/monitoring"],
+    ["users", "Researchers", "/researchers"],
+    ["audit", "Relationship guidance", "/relationship-exceptions"],
+    ["reports", "Reports", "/reports"],
     ["notifications", "Notifications", "/notifications"],
     ["help", "Help", "/help"]
   ],
@@ -61,20 +75,29 @@ const navigation = {
     ["home", "Legal dashboard", "/legal"],
     ["legal", "Review queue", "/legal/queue"],
     ["agreements", "All agreements", "/agreements"],
-    ["notifications", "Notifications", "/notifications"]
+    ["notifications", "Notifications", "/notifications"],
+    ["help", "Help", "/help"]
   ],
   me: [
     ["home", "M&E dashboard", "/monitoring"],
     ["agreements", "All agreements", "/agreements"],
+    ["partners", "Partners", "/partners"],
+    ["users", "Researchers", "/researchers"],
+    ["reports", "Performance reports", "/reports"],
     ["notifications", "Notifications", "/notifications"],
-    ["reports", "Performance reports", "/reports"]
+    ["help", "Help", "/help"]
+  ],
+  dvc_rpe: [
+    ["home", "Executive overview", "/executive"],
+    ["agreements", "All agreements", "/agreements"],
+    ["partners", "Partners", "/partners"],
+    ["reports", "Reports", "/reports"],
+    ["help", "Help", "/help"]
   ]
 };
 
-// The topbar search only makes sense on pages you actually browse/search a
-// list of agreements from -- not on a create form, a single agreement's own
-// detail page, notifications, help, or anywhere else.
-const SEARCH_VISIBLE_PATHS = ["/researcher", "/linkages", "/legal", "/monitoring", "/agreements"];
+// The topbar search is shown on every workspace page so the topbar keeps the
+// same layout everywhere; it always searches the agreement register.
 
 export default function Layout() {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -138,21 +161,21 @@ export default function Layout() {
         <header className="topbar">
           <button className="icon-button menu-button" onClick={() => setMobileOpen(true)} aria-label="Open navigation"><Menu size={22} /></button>
           <div className="topbar-title"><strong>{config.workspace}</strong><span>{config.shortDescription}</span></div>
-          {SEARCH_VISIBLE_PATHS.includes(location.pathname) && <form className="global-search" role="search" onSubmit={(event) => { event.preventDefault(); const query = globalSearch.trim(); if (query) navigate(`/agreements?search=${encodeURIComponent(query)}`); }}>
+          <form className="global-search" role="search" onSubmit={(event) => { event.preventDefault(); const query = globalSearch.trim(); if (query) navigate(`/agreements?search=${encodeURIComponent(query)}`); }}>
             <Search size={18} aria-hidden="true" />
             <input value={globalSearch} onChange={(event) => setGlobalSearch(event.target.value)} aria-label="Search agreements and partners" placeholder="Search reference, agreement or partner…" />
-          </form>}
+          </form>
           <div className="topbar-actions">
             {isMockMode && <StatusBadge tone="blue">Demo mode</StatusBadge>}
             <div className="notification-wrap">
               <button ref={notificationButtonRef} className="icon-button notification-button" onClick={() => setShowNotifications((value) => !value)} aria-expanded={showNotifications} aria-controls="notification-popover" aria-haspopup="dialog" aria-label={`${unread} unread notifications`}><Bell size={20} />{unread > 0 && <span>{unread > 99 ? "99+" : unread}</span>}</button>
               {showNotifications && (
                 <div id="notification-popover" className="notification-popover" role="dialog" aria-label="Notifications">
-                  <div className="popover-head"><div><strong>Notifications</strong><span>{unread} unread</span></div><div className="popover-head-actions"><button className="text-button" onClick={() => void markAllRead().catch(() => {})}>Mark all read</button><Link to="/notifications" onClick={() => setShowNotifications(false)}>View all</Link></div></div>
+                  <div className="popover-head"><div><strong>Notifications</strong><span>{unread} unread</span></div><div className="popover-head-actions"><button className="text-button" disabled={unread === 0} onClick={() => void markAllRead().catch(() => {})}>Mark all read</button><Link to="/notifications" onClick={() => setShowNotifications(false)}>View all</Link></div></div>
                   <div className="popover-list">
                     {recent.map((item) => (
                       <Link key={item.id} to={item.action_url || "/notifications"} className={`popover-notification ${item.is_read ? "read" : "unread"}`} onClick={() => { if (!item.is_read) void markRead(item.id).catch(() => {}); setShowNotifications(false); }}>
-                        <span aria-hidden="true" className={`priority-dot priority-${item.priority}`} />
+                        <span aria-hidden="true" className={`priority-dot priority-${item.priority} ${item.is_read ? "is-read" : ""}`} />
                         <div><strong>{item.title}</strong><span>{item.agreement_title || item.category.replace("_", " ")}</span><small>{item.actor_name} · {item.requires_action ? item.message : "Informational update"}</small></div>
                       </Link>
                     ))}
@@ -163,7 +186,7 @@ export default function Layout() {
               )}
             </div>
             <Link className="icon-button" to="/help" aria-label="Open help"><HelpCircle size={20} /></Link>
-            <div className="topbar-user"><div className="avatar avatar-small">{initials(user?.full_name)}</div><div><strong>{user?.full_name}</strong><span>{user?.department || config.label}</span></div></div>
+            <div className="topbar-user"><div className="avatar avatar-small">{initials(user?.full_name)}</div><div><strong>{user?.full_name}</strong><span>{config.label}</span></div></div>
           </div>
         </header>
         <main id="workspace-main" className="workspace-main"><Outlet /></main>

@@ -26,7 +26,7 @@ def _email():
 
 
 def test_signup_disabled_by_default():
-    assert client.get("/api/auth/config").json() == {"demo_signup_enabled": False}
+    assert client.get("/api/auth/config").json()["demo_signup_enabled"] is False
     response = client.post("/api/auth/signup", json={"email": _email(), "password": "demo-pass-1", "role": "legal"})
     assert response.status_code == 404
 
@@ -34,7 +34,7 @@ def test_signup_disabled_by_default():
 def test_signup_each_office_and_login(monkeypatch):
     _enable(monkeypatch)
     try:
-        assert client.get("/api/auth/config").json() == {"demo_signup_enabled": True}
+        assert client.get("/api/auth/config").json()["demo_signup_enabled"] is True
         for role in ("legal", "linkages", "me"):
             email = _email()
             response = client.post("/api/auth/signup", json={"email": email, "password": "demo-pass-1", "role": role, "department": "ignored"})
@@ -53,10 +53,10 @@ def test_researcher_needs_department_and_duplicates_rejected(monkeypatch):
         email = _email()
         payload = {"email": email, "password": "demo-pass-1", "role": "researcher"}
         assert client.post("/api/auth/signup", json=payload).status_code == 422
-        ok = client.post("/api/auth/signup", json={**payload, "department": "Computing"})
-        assert ok.status_code == 201 and ok.json()["user"]["department"] == "Computing"
+        ok = client.post("/api/auth/signup", json={**payload, "department": "College of Health Sciences (COHES)"})
+        assert ok.status_code == 201 and ok.json()["user"]["department"] == "College of Health Sciences (COHES)"
         assert ok.json()["user"]["full_name"].endswith(" Person")
-        assert client.post("/api/auth/signup", json={**payload, "department": "Computing"}).status_code == 409
+        assert client.post("/api/auth/signup", json={**payload, "department": "College of Health Sciences (COHES)"}).status_code == 409
         assert client.post("/api/auth/signup", json={**payload, "email": "legal@accord360.app", "department": "x", "role": "legal"}).status_code == 409
     finally:
         object.__setattr__(settings, "allow_demo_signup", False)

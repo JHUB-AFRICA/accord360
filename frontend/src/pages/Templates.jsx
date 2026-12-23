@@ -1,152 +1,122 @@
-import { AlertTriangle, CheckCircle2, Download, HelpCircle, ToggleLeft, ToggleRight, UploadCloud } from "lucide-react";
+import { Check, Copy, ExternalLink, Plus } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import ErrorState from "../components/ErrorState.jsx";
+import FormField from "../components/FormField.jsx";
+import LoadingState from "../components/LoadingState.jsx";
 import PageHeader from "../components/PageHeader.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import Toast from "../components/Toast.jsx";
-import { activateTemplate, createTemplate, deactivateTemplate, downloadTemplate, listFieldDefinitions, listTemplates } from "../lib/backend.js";
+import { activateTemplate, createTemplate, deactivateTemplate, getTemplateSharing, listTemplates } from "../lib/backend.js";
+import EmptyState from "../components/EmptyState.jsx";
 
-const DOCUMENT_TYPES = ["MoU", "CRA", "CA", "Progress Report", "Other"];
+const AGREEMENT_TITLES = ["MoU", "CRA", "CA", "Progress Report", "Other"];
+const isSheet = (type) => type.trim().toLowerCase().startsWith("progress");
 
-// GOOGLE_DOCS_DRAFTING_BRIEF.md Section 4 — accepts either a bare Doc id or
-// a full docs.google.com/.../d/<id>/edit URL and pulls out the id.
+// The Doc id from a pasted Google Docs or Sheets link, or the id on its own.
 function parseGoogleDocId(value) {
-  const trimmed = (value || "").trim();
-  const match = trimmed.match(/\/d\/([a-zA-Z0-9_-]+)/);
-  return match ? match[1] : trimmed;
+  const text = value.trim();
+  const id = text.match(/\/d\/([a-zA-Z0-9_-]{15,})/)?.[1] || text.match(/[?&]id=([a-zA-Z0-9_-]{15,})/)?.[1];
+  return id || (/^[a-zA-Z0-9_-]{15,}$/.test(text) ? text : "");
 }
+
+const docUrl = (template) => `https://docs.google.com/${isSheet(template.document_type) ? "spreadsheets" : "document"}/d/${template.master_doc_id}/edit`;
+
+// Templates in use first, then by title.
+const inOrder = (templates) => [...templates].sort((a, b) => Number(b.is_active) - Number(a.is_active) || a.document_type.localeCompare(b.document_type) || b.id - a.id);
 
 export default function Templates() {
   const [templates, setTemplates] = useState(null);
-  const [fields, setFields] = useState([]);
-  const [documentType, setDocumentType] = useState("MoU");
-  const [customType, setCustomType] = useState("");
-  const [file, setFile] = useState(null);
-  const [masterDocInput, setMasterDocInput] = useState("");
+  const [title, setTitle] = useState("MoU");
+  const [customTitle, setCustomTitle] = useState("");
+  const [link, setLink] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [showGuide, setShowGuide] = useState(false);
+  const [busy, setBusy] = useState(null);
+  const [activateNow, setActivateNow] = useState(true);
+  const [shareWith, setShareWith] = useState("");
+  const [copied, setCopied] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     setError("");
-    try {
-      const [templateList, definitions] = await Promise.all([listTemplates({ includeArchived: true }), listFieldDefinitions()]);
-      setTemplates(templateList);
-      setFields(definitions);
-    } catch (requestError) {
-      setError(requestError.message);
-    }
+    listTemplates({ includeArchived: true }).then(setTemplates).catch((requestError) => setError(requestError.message));
   }, []);
-
   useEffect(() => { load(); }, [load]);
+  useEffect(() => { getTemplateSharing().then((info) => setShareWith(info?.service_account_email || "")).catch(() => {}); }, []);
 
-  async function upload(event) {
-    event.preventDefault();
-    const resolvedType = documentType === "Other" ? customType.trim() : documentType;
-    if (!resolvedType) return setError("Enter a document type.");
-    const master_doc_id = parseGoogleDocId(masterDocInput);
-    if (!master_doc_id) return setError("Paste the Google Doc or Google Sheet link or id for the master template.");
-    setSubmitting(true);
-    setError("");
-    try {
-      const created = await createTemplate({ document_type: resolvedType, master_doc_id, file: file || undefined });
-      setTemplates((current) => [created, ...current]);
-      setFile(null);
-      setMasterDocInput("");
-      setMessage(`${created.document_type} template created. Activate it once you're ready for Researchers to use it.`);
-    } catch (requestError) {
-      setError(requestError.message);
-    } finally {
-      setSubmitting(false);
-    }
+  function copyShareEmail() {
+    navigator.clipboard?.writeText(shareWith).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }).catch(() => {});
   }
 
-  async function toggleActive(template) {
+  const documentType = title === "Other" ? customTitle.trim() : title;
+
+  async function add(event) {
+    event.preventDefault();
     setError("");
+    if (documentType.length < 2) return setError("Enter the agreement title.");
+    const master_doc_id = parseGoogleDocId(link);
+    if (!master_doc_id) return setError("Paste the full link from the Google Doc's address bar.");
+    setBusy("add");
+    try {
+      let created = await createTemplate({ document_type: documentType, master_doc_id });
+      if (activateNow && !created.is_active) created = await activateTemplate(created.id);
+      setTemplates((current) => [created, ...current.map((item) => (created.is_active && item.document_type === created.document_type ? { ...item, is_active: false } : item))]);
+      setLink("");
+      setCustomTitle("");
+      setTitle("MoU");
+      setMessage(created.is_active ? `${created.document_type} template added and now in use.` : `${created.document_type} template added. Activate it when Researchers should start using it.`);
+    } catch (requestError) { setError(requestError.message); } finally { setBusy(null); }
+  }
+
+  async function toggle(template) {
+    setError("");
+    setBusy(template.id);
     try {
       const updated = template.is_active ? await deactivateTemplate(template.id) : await activateTemplate(template.id);
-      setTemplates((current) => current.map((item) => item.id === updated.id ? updated : item));
+      // Only one template per title is in use, so activating one stops the other.
+      setTemplates((current) => current.map((item) => {
+        if (item.id === updated.id) return updated;
+        return updated.is_active && item.document_type === updated.document_type ? { ...item, is_active: false } : item;
+      }));
       setMessage(`${updated.document_type} template ${updated.is_active ? "activated" : "deactivated"}.`);
-    } catch (requestError) {
-      setError(requestError.message);
-    }
+    } catch (requestError) { setError(requestError.message); } finally { setBusy(null); }
   }
 
-  if (!templates) return <PageHeader eyebrow="Templates" title="MoU, CA and CRA templates" />;
-
-  const groups = templates.reduce((acc, template) => {
-    (acc[template.document_type] ||= []).push(template);
-    return acc;
-  }, {});
-  const groupOrder = [...DOCUMENT_TYPES.filter((type) => type !== "Other"), ...Object.keys(groups).filter((type) => !DOCUMENT_TYPES.includes(type)), "Other"].filter((type) => groups[type]?.length);
+  const header = <PageHeader eyebrow="Templates" title="Agreement templates" description="Choose an agreement title, paste its Google Doc link, then activate it." />;
+  if (!templates) return <>{header}{error ? <ErrorState message={error} onRetry={load} /> : <LoadingState label="Loading templates" />}</>;
 
   return <>
     <Toast message={message} onClose={() => setMessage("")} />
     <Toast message={error} type="error" onClose={() => setError("")} />
-    <PageHeader eyebrow="Templates" title="Agreement and progress templates" description="Link a Google Doc or Google Sheet master template, then activate it. Progress Report templates must be Google Sheets." />
+    {header}
 
-    <div className="detail-grid">
-      <section className="panel detail-main-card">
-        <div className="panel-head"><div><h2>Add a template</h2></div></div>
-        <form className="form-grid" onSubmit={upload}>
-          <label className="form-field"><span>Document type *</span>
-            <select value={documentType} onChange={(event) => setDocumentType(event.target.value)}>
-              {DOCUMENT_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
-            </select>
-          </label>
-          {documentType === "Other" && <label className="form-field"><span>Type name *</span><input value={customType} onChange={(event) => setCustomType(event.target.value)} placeholder="e.g. Research Collaboration Agreement" /></label>}
-          <label className="form-field span-2">
-            <span>Google Doc or Google Sheet master template *</span>
-            <input
-              value={masterDocInput}
-              onChange={(event) => setMasterDocInput(event.target.value)}
-              placeholder="Paste the docs.google.com link or Doc id"
-            />
-            <small>Share this Doc with the Accord 360 service account as Editor first. This is what Researchers actually copy — a template can't be activated without it.</small>
-          </label>
-          <label className="form-field span-2">
-            <span>Reference file (optional)</span>
-            <label className="upload-zone compact-upload">
-              <UploadCloud />
-              <strong>{file?.name || "Choose a file"}</strong>
-              <span>A copy for Linkages' own records. Accord 360 never reads or renders it.</span>
-              <input type="file" onChange={(event) => setFile(event.target.files?.[0] || null)} />
-            </label>
-          </label>
-          <button className="primary-button" disabled={submitting} type="submit">{submitting ? "Saving…" : "Add template"}</button>
-        </form>
-      </section>
-
-      <aside className="panel detail-side-card">
-        <div className="panel-head"><div><h2><HelpCircle size={16} /> Structured intake fields</h2></div></div>
-        {showGuide
-          ? <div className="table-wrap"><table><thead><tr><th>Field</th><th>Required</th></tr></thead><tbody>{fields.map((field) => <tr key={field.id}><td>{field.label}</td><td>{field.required ? "Yes" : "No"}</td></tr>)}</tbody></table></div>
-          : <p className="helper-note">These are the data fields the Researcher's intake form collects alongside the Google Doc — used for expiry alerts, M&E tracking and the dashboard. <button type="button" className="text-link" onClick={() => setShowGuide(true)}>Show the full list</button></p>}
-      </aside>
-    </div>
-
-    {groupOrder.map((type) => (
-      <section className="panel data-panel" key={type}>
-        <div className="panel-head"><div><h2>{type}</h2><p>{groups[type].filter((t) => t.is_active).length ? "One active template" : "No active template yet"}</p></div></div>
-        <div className="document-list">
-          {groups[type].map((template) => (
-            <article className="document-row" key={template.id}>
-              <span className="document-icon">{template.is_active ? <CheckCircle2 /> : <AlertTriangle />}</span>
-              <div>
-                <strong>{template.document_type}</strong>
-                <span>Added by {template.uploaded_by?.full_name || "Accord360"}</span>
-                {!template.master_doc_id && <small>No Google Doc linked — Researchers can't use this template yet</small>}
-              </div>
-              <StatusBadge tone={template.is_active ? "green" : "slate"}>{template.is_active ? "Active" : "Inactive"}</StatusBadge>
-              {template.file && <button className="icon-button" onClick={() => downloadTemplate(template.id, template.file.split("/").pop()).catch((requestError) => setError(requestError.message))} aria-label="Download reference file"><Download size={18} /></button>}
-              <button className="secondary-button compact-button" onClick={() => toggleActive(template)}>
-                {template.is_active ? <><ToggleRight size={16} /> Deactivate</> : <><ToggleLeft size={16} /> Activate</>}
-              </button>
-            </article>
-          ))}
+    <section className="panel data-panel">
+      <div className="panel-head"><div><h2>Add a template</h2></div></div>
+      <form className="data-panel-body" onSubmit={add}>
+        <div className="form-grid">
+          <FormField label="Agreement title" required>
+            <select value={title} onChange={(event) => setTitle(event.target.value)}>{AGREEMENT_TITLES.map((item) => <option key={item} value={item}>{item}</option>)}</select>
+            {title === "Other" && <input className="inline-input" aria-label="Name of the agreement" value={customTitle} maxLength="120" onChange={(event) => setCustomTitle(event.target.value)} placeholder="e.g. Research Collaboration Agreement" />}
+          </FormField>
+          <FormField label={isSheet(documentType) ? "Google Sheet link" : "Google Doc link"} required hint={shareWith ? undefined : "Share it with the Accord 360 service account as Editor first."}>
+            <input value={link} onChange={(event) => setLink(event.target.value)} placeholder={`https://docs.google.com/${isSheet(documentType) ? "spreadsheets" : "document"}/d/…`} />
+          </FormField>
         </div>
-      </section>
-    ))}
-    {!groupOrder.length && <section className="panel data-panel"><p className="empty-state">No templates have been added yet.</p></section>}
+        {shareWith && <div className="share-with-note"><span>Before adding, share the Doc with this account as <b>Editor</b>:</span><code>{shareWith}</code><button type="button" className="secondary-button compact-button" onClick={copyShareEmail}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</button></div>}
+        <label className="checkbox-row"><input type="checkbox" checked={activateNow} onChange={(event) => setActivateNow(event.target.checked)} /> Make it the active template for this title</label>
+        <div className="form-actions-right"><button className="primary-button" disabled={busy === "add"}><Plus size={16} /> {busy === "add" ? "Adding…" : "Add template"}</button></div>
+      </form>
+    </section>
+
+    <section className="panel data-panel">
+      <div className="panel-head"><div><h2>Your templates</h2><p>Researchers use the active one for each title.</p></div></div>
+      <div className="data-panel-body">
+        {templates.length ? <ul className="terms-list template-list">{inOrder(templates).map((template) => <li key={template.id}>
+          <div><strong>{template.document_type}</strong><span>{template.master_doc_id ? `Added by ${template.uploaded_by?.full_name || "Accord360"}` : "No Google Doc linked"}</span></div>
+          <StatusBadge tone={template.is_active ? "green" : "slate"}>{template.is_active ? "Active" : "Inactive"}</StatusBadge>
+          {template.master_doc_id && <a className="text-link" href={docUrl(template)} target="_blank" rel="noreferrer"><ExternalLink size={14} /> Open</a>}
+          <button className="secondary-button compact-button" disabled={busy === template.id || (!template.is_active && !template.master_doc_id)} onClick={() => toggle(template)}>{template.is_active ? "Deactivate" : "Activate"}</button>
+        </li>)}</ul> : <EmptyState compact title="No templates yet" text="Add the first one above." />}
+      </div>
+    </section>
   </>;
 }

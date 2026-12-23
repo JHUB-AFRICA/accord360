@@ -100,3 +100,27 @@ def set_read(notification: Notification, read: bool) -> None:
     """Maintain the read_at/is_read invariant."""
     notification.is_read = read
     notification.read_at = utc_now() if read else None
+
+
+def resolve_clearance_notifications(db: Session, clearance_id: int) -> int:
+    """Close the open tasks about one partner clearance request once it has
+    moved on, so nobody is left with an "Open task" that leads nowhere."""
+    from sqlalchemy import or_
+
+    query = select(Notification).where(
+        Notification.requires_action.is_(True), Notification.resolved_at.is_(None),
+        or_(
+            Notification.action_url.like(f"%clearance={clearance_id}"),
+            Notification.action_url.like(f"%clearance={clearance_id}&%"),
+            *[Notification.dedupe_key.like(f"{prefix}:{clearance_id}:%") for prefix in (
+                "partner-clearance", "partner-clearance-resubmitted", "partner-clearance-director", "partner-clearance-withdrawn",
+            )],
+        ),
+    )
+    rows = db.scalars(query).all()
+    now = utc_now()
+    for row in rows:
+        row.resolved_at = now
+        if not row.is_read:
+            row.is_read, row.read_at = True, now
+    return len(rows)

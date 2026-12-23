@@ -44,6 +44,12 @@ services:
   accord-backend:
     image: ${IMAGE_REPOSITORY}:backend-${RELEASE_TAG}
     restart: unless-stopped
+    # The published frontend proxies /api to the historical `backend` hostname.
+    # Keep the descriptive service name while providing that compatibility alias.
+    networks:
+      default:
+        aliases:
+          - backend
     environment:
       APP_NAME: ${APP_NAME}
       ENVIRONMENT: ${ENVIRONMENT}

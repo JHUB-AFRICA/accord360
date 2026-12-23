@@ -94,18 +94,18 @@ def drive(monkeypatch):
         object.__setattr__(settings, "google_drive_demo_doc_id", previous[1])
 
 
-def _setup(db, status="linkages_review", partner_email=None):
+def _setup(db, status="linkages_admin_review", partner_email=None):
     suffix = uuid4().hex[:8]
     researcher = User(full_name="R", email=f"researcher-{suffix}@example.org",
                       password_hash=hash_password("Password@123"), role="researcher")
     linkages = User(full_name="L", email=f"linkages-{suffix}@example.org",
-                    password_hash=hash_password("Password@123"), role="linkages")
+                    password_hash=hash_password("Password@123"), role="linkages_admin")
     partner = Partner(name=f"P {suffix}", sector="Research", country="Kenya", contact_email=partner_email)
     db.add_all([researcher, linkages, partner])
     db.flush()
     agreement = Agreement(
         title=f"A {suffix}", department="Computing", partner_id=partner.id, researcher_id=researcher.id,
-        status=status, start_date=date.today(), end_date=date.today() + timedelta(days=365),
+        status=status, drafting_contact_email=partner_email, start_date=date.today(), end_date=date.today() + timedelta(days=365),
         template_copy_doc_id=f"doc-{suffix}",
     )
     db.add(agreement)
@@ -142,8 +142,8 @@ def test_removed_partner_who_reshared_to_themselves_is_removed_again(drive):
         agreement_service.reconcile_drive_access(db, agreement)
         assert "partner@example.org" in drive.emails(doc)
 
-        agreement_service.reconcile_drive_access(db, agreement, target_status="linkages_review")
-        agreement.status = "linkages_review"
+        agreement_service.reconcile_drive_access(db, agreement, target_status="linkages_admin_review")
+        agreement.status = "linkages_admin_review"
         db.commit()
         assert "partner@example.org" not in drive.emails(doc)
 
@@ -232,3 +232,99 @@ def test_dotted_gmail_researcher_is_downgraded_to_read_only(drive):
 
         assert drive.perms[doc]["dotted"]["role"] == "reader"
         assert len([p for p in drive.list(doc) if p.get("emailAddress") == canonical]) == 1
+
+
+REVIEW_STATUSES = ["linkages_admin_review", "director_linkages_review", "legal_review"]
+
+
+def _role_of(drive, doc, email):
+    return next((p["role"] for p in drive.list(doc) if p.get("emailAddress") == email), None)
+
+
+@pytest.mark.parametrize("status", REVIEW_STATUSES)
+def test_researcher_can_only_read_during_review(drive, status):
+    with SessionLocal() as db:
+        agreement, researcher, linkages = _setup(db, status="draft_generated")
+        doc = agreement.template_copy_doc_id
+        agreement_service.reconcile_drive_access(db, agreement)
+        assert _role_of(drive, doc, researcher.email) == "writer"
+
+        agreement_service.reconcile_drive_access(db, agreement, target_status=status)
+        agreement.status = status
+        db.commit()
+        assert _role_of(drive, doc, researcher.email) == "reader"
+        assert _role_of(drive, doc, linkages.email) == "writer"
+        assert agreement_service.inspect_drive_access(db, agreement)["synchronized"]
+
+
+def test_researcher_who_gets_edit_access_back_during_review_is_reset_to_read_only(drive):
+    with SessionLocal() as db:
+        agreement, researcher, _ = _setup(db, status="legal_review")
+        doc = agreement.template_copy_doc_id
+        # Someone with edit rights shares the Doc with them again as an editor.
+        drive.add(doc, "back-in", email=researcher.email, role="writer")
+        assert researcher.email in agreement_service.inspect_drive_access(db, agreement)["wrong_role"]
+
+        assert run_drive_access_sweep(db)["failed"] == 0
+        assert _role_of(drive, doc, researcher.email) == "reader"
+
+
+def test_returned_agreement_is_editable_and_partner_only_when_asked(drive):
+    with SessionLocal() as db:
+        agreement, researcher, _ = _setup(db, status="returned_to_researcher", partner_email="partner-input@example.org")
+        doc = agreement.template_copy_doc_id
+        agreement_service.reconcile_drive_access(db, agreement)
+        assert _role_of(drive, doc, researcher.email) == "writer"
+        assert _role_of(drive, doc, "partner-input@example.org") is None
+
+        agreement.partner_input_required = True
+        agreement_service.reconcile_drive_access(db, agreement)
+        assert _role_of(drive, doc, "partner-input@example.org") == "writer"
+        # The flag never opens the Doc to the partner outside a return.
+        agreement_service.reconcile_drive_access(db, agreement, target_status="linkages_admin_review")
+        assert _role_of(drive, doc, "partner-input@example.org") is None
+
+
+def test_one_person_with_two_roles_keeps_the_stronger_access(drive):
+    with SessionLocal() as db:
+        agreement, researcher, _ = _setup(db, status="linkages_admin_review")
+        researcher.role = "linkages_admin"
+        db.commit()
+        result = agreement_service.reconcile_drive_access(db, agreement)
+        assert _role_of(drive, agreement.template_copy_doc_id, researcher.email) == "writer"
+        assert not agreement_service.reconcile_drive_access(db, agreement)["upgraded"], result
+
+
+def test_every_handoff_sets_the_right_doc_access(drive):
+    """The whole round trip through the real workflow actions, not just the reconciler."""
+    from app.modules.workflows.schemas import TransitionRequest
+
+    partner = "handoff-partner@example.org"
+    with SessionLocal() as db:
+        agreement, researcher, admin = _setup(db, status="draft_generated", partner_email=partner)
+        people = {}
+        for role in ("director_linkages", "legal"):
+            people[role] = User(full_name=role, email=f"{role}-{uuid4().hex[:8]}@example.org",
+                                password_hash=hash_password("Password@123"), role=role)
+            db.add(people[role])
+        agreement.partnership_category = "Other"
+        db.commit()
+        doc = agreement.template_copy_doc_id
+        agreement_service.reconcile_drive_access(db, agreement)
+        db.commit()
+
+        def move(user, action, **extra):
+            agreement_service.transition_agreement(db, user, agreement.id, TransitionRequest(action=action, **extra), None)
+            return tuple(_role_of(drive, doc, email) for email in (researcher.email, partner, admin.email))
+
+        director, legal = people["director_linkages"], people["legal"]
+        assert move(researcher, "submit") == ("reader", None, "writer")
+        assert move(admin, "return_to_researcher", comment="Ask them", partner_input_required=True)[:2] == ("writer", "writer")
+        assert move(researcher, "resubmit", comment="Done") == ("reader", None, "writer")
+        assert move(admin, "return_to_researcher", comment="Typo")[:2] == ("writer", None)
+        assert move(researcher, "resubmit", comment="Done") == ("reader", None, "writer")
+        assert move(admin, "submit_to_director")[:2] == ("reader", None)
+        assert move(director, "send_to_legal")[:2] == ("reader", None)
+        assert _role_of(drive, doc, legal.email) == "writer"
+        assert move(legal, "return_to_linkages_admin", comment="Clause 4")[:2] == ("reader", None)
+        assert _role_of(drive, doc, legal.email) is None

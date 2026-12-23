@@ -8,11 +8,18 @@ export const ROLE_CONFIG = {
     shortDescription: "Initiate collaborations, respond to corrections and track assigned partnerships.",
     scope: "own"
   },
-  linkages: {
-    label: "Linkages Officer",
-    workspace: "Linkages Operations Workspace",
-    home: "/linkages",
-    shortDescription: "Coordinate partner records, reviews and agreement hand-offs.",
+  linkages_admin: {
+    label: "Linkages Admin",
+    workspace: "Linkages Admin Workspace",
+    home: "/linkages/admin",
+    shortDescription: "Classify submissions, coordinate corrections and prepare Director decisions.",
+    scope: "all"
+  },
+  director_linkages: {
+    label: "Director of Linkages",
+    workspace: "Linkages Director Workspace",
+    home: "/linkages/director",
+    shortDescription: "Make the final Linkages decision before an agreement reaches Legal.",
     scope: "all"
   },
   legal: {
@@ -26,8 +33,15 @@ export const ROLE_CONFIG = {
     label: "M&E Officer",
     workspace: "Monitoring & Evaluation Workspace",
     home: "/monitoring",
-    shortDescription: "Update deliverables, evidence and partnership value records.",
+    shortDescription: "Keep every agreement record, watch expiry dates and archive what ends.",
     scope: "active"
+  },
+  dvc_rpe: {
+    label: "DVC RPE",
+    workspace: "Executive Overview",
+    home: "/executive",
+    shortDescription: "A read-only view of the University's partnership agreements.",
+    scope: "all"
   }
 };
 
@@ -51,9 +65,9 @@ export function roleHome(role) {
 }
 
 export function canCreateAgreement(role) {
-  return ["researcher", "linkages"].includes(role);
+  return role === "researcher";
 }
 
 export function canViewAllAgreements(role) {
-  return ["linkages"].includes(role);
+  return ["linkages_admin", "director_linkages"].includes(role);
 }

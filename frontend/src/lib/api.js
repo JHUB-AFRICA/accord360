@@ -33,7 +33,9 @@ async function request(path, options = {}) {
     let message = `Request failed (${response.status})`;
     try {
       payload = await response.json();
-      message = payload.detail || payload.message || message;
+      // Validation errors arrive as a list with one entry per field.
+      const detail = Array.isArray(payload.detail) ? payload.detail.map((item) => (/not a valid email address/i.test(item.msg || "") ? "Enter a valid email address, for example name@jkuat.ac.ke" : String(item.msg || "").replace(/^Value error, /, ""))).filter(Boolean).join(". ") : payload.detail;
+      message = detail || payload.message || message;
     } catch {
       const body = await response.text();
       if (body) message = body;

@@ -1,7 +1,7 @@
 import EmptyState from "./EmptyState";
 
-export default function DataTable({ columns, rows, keyField = "id", onRowClick, emptyTitle, emptyText }) {
-  if (!rows?.length) return <EmptyState title={emptyTitle} text={emptyText} />;
+export default function DataTable({ columns, rows, keyField = "id", onRowClick, emptyTitle, emptyText, compactEmpty = false }) {
+  if (!rows?.length) return <EmptyState title={emptyTitle} text={emptyText} compact={compactEmpty} />;
   return (
     <div className="table-wrap">
       <table>

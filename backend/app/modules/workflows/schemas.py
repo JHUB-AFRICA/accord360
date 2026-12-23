@@ -25,21 +25,27 @@ class WorkflowEventOut(ORMModel):
 # which is exposed through this endpoint).
 TransitionAction = Literal[
     "submit",
+    "submit_to_director",
     "send_to_legal",
+    "request_legal_rereview",
     "return_to_researcher",
-    "return_to_linkages",
+    "return_to_linkages_admin",
     "resubmit",
     "approve",
     "start_signing",
     "mark_fully_executed",
     "renew",
     "archive",
+    "withdraw",
+    "close",
 ]
 
 
 class TransitionRequest(BaseModel):
     action: TransitionAction
     comment: str | None = Field(default=None, max_length=4000)
+    # Only for return_to_researcher: let the partner contact edit the Doc too.
+    partner_input_required: bool = False
 
 class NotificationOut(ORMModel):
     id: int

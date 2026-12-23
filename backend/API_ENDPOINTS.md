@@ -52,6 +52,75 @@ Errors normally have this shape:
 {"detail": "Human-readable explanation"}
 ```
 
+## Partner & Collaboration Clearance
+
+### `POST /partners/clearance-requests`
+
+Researchers submit a proposed collaboration before an agreement draft is
+created. A request may point to a suggested registry partner, or provide new
+institution identity evidence (country, type, website, official contact and
+aliases).
+
+### `GET /partners/clearance-requests`
+
+Researchers receive their own requests; Linkages Admin and the Director receive
+the institutional queue. Each request includes its visible decision history.
+
+### `PUT /partners/clearance-requests/{request_id}`
+
+Only the owning Researcher may update and resubmit a request in
+`needs_information`. The original Linkages feedback and all prior decisions
+remain in the request history. The optional `response_note` is the Researcher's
+answer to Linkages and is stored as the comment on the `resubmit` event. A
+partner already matched by Linkages is kept unless a different
+`matched_partner_id` is sent.
+
+### `POST /partners/clearance-requests/{request_id}/action`
+
+Linkages Admin may return a request for information, approve it, decline it
+(`comment` required), or submit it to the Director for guidance. Approval needs
+a `comment` explaining why the work is different when another agreement or open
+clearance exists for the partner. The Director may approve a separate agreement
+or decline it. An approved clearance is consumed
+by the first linked agreement draft.
+
+## Relationship guidance for existing partners
+
+### `GET /partners/relationship-check?name=`
+
+The same response as below for a typed institution name. Word order and filler
+words are ignored, so "Tokyo University" finds "University of Tokyo".
+`partner_id` and `partner_name` are null when no registry record matches.
+
+### `GET /partners/{partner_id}/relationship-check`
+
+Lists `relationships` (agreements) and `open_clearances` (proposals without an
+agreement yet) with researcher, title, school (`department`) and status.
+Linkages roles also receive `purpose`, `contact_name` and `contact_email`.
+
+The result informs people; it does not block a proposal. Linkages decides
+whether the work is the same. It never returns agreement documents, legal
+comments or financial terms.
+
+### `POST /partners/relationship-exceptions`
+
+Researchers request guidance for a distinct proposed agreement. The request
+contains `partner_id`, `title`, `agreement_instrument`, `department`, and a
+`reason` explaining why a separate instrument is needed.
+
+### `GET /partners/relationship-exceptions`
+
+Researchers receive only their own requests. Linkages Admin and the Director
+receive the institutional queue.
+
+### `POST /partners/relationship-exceptions/{exception_id}/action`
+
+Allowed actions are role- and status-gated: a Researcher may `resubmit` a
+returned request; Linkages Admin may `return_to_researcher` or
+`submit_to_director`; and the Director may `approve` or `decline`. An approval
+is single-use and only permits the exact partner, title, template, and
+department recorded in the request.
+
 ## 2. Instructional AI assistant
 
 ### `POST /ai/chat`
@@ -92,10 +161,18 @@ The backend recognizes exactly these role values:
 
 ```text
 researcher
-linkages
+linkages_admin
+director_linkages
 legal
 me
+dvc_rpe
 ```
+
+`dvc_rpe` (DVC Research, Production & Extension) is read-only executive
+oversight: it can list and open every agreement, view dashboards and reports,
+and export the register CSV. It has no workflow actions (`available_actions`
+is always empty), `template_copy_url` is always `null`, and agreement version
+downloads return `403`.
 
 Frontend route guards are not security controls. The backend applies
 authentication, role checks, and agreement scope on every protected route.
@@ -210,7 +287,8 @@ Returns the updated `UserOut`.
 
 ### `GET /partners`
 
-Requires a valid token. Returns `PartnerOut[]`.
+Requires a valid token. Returns `PartnerOut[]`. `website` and `aliases`
+(nullable) come from the partner's latest approved or used clearance request.
 
 Each partner contains:
 
@@ -219,7 +297,8 @@ Each partner contains:
   "id": 1,
   "name": "Example University",
   "sector": "Education",
-  "partner_type": "Institution",
+  "partner_type": "Industry / Private Sector",
+  "industry_domain": "ICT",
   "country": "Kenya",
   "contact_name": "Contact Person",
   "contact_email": "contact@example.org",
@@ -240,7 +319,8 @@ Request fields:
 {
   "name": "Example University",
   "sector": "Education",
-  "partner_type": "Institution",
+  "partner_type": "Industry / Private Sector",
+  "industry_domain": "ICT",
   "country": "Kenya",
   "contact_name": "Contact Person",
   "contact_email": "contact@example.org",
@@ -250,7 +330,11 @@ Request fields:
 }
 ```
 
-Only `name` and `sector` are required by validation. Returns `PartnerOut` with
+Only `name` and `sector` are required by validation. `partner_type` is one of the
+active `partner_type` reference-data labels. `industry_domain` is required when it
+is `Industry / Private Sector` (a label from the `industry_domain` reference data,
+or any other text) and is cleared for every other type. A partner may keep a type
+that has since been retired, but cannot be moved to one. Returns `PartnerOut` with
 status `201`; duplicate/conflicting records return `409`.
 
 ### `PUT /partners/{partner_id}`
@@ -262,18 +346,22 @@ Requires `linkages` or `director_linkages`. Uses the same request body as
 
 ### `GET /templates`
 
-Requires authentication. Returns template rows with `document_type`, active
-state, placeholder validation (`present`, `missing_required`,
-`unknown_tokens`) and uploader metadata. Only Linkages can manage templates.
-`GET /templates/fields` returns the configured `FieldDefinition` rows used by
-both the Researcher form and template validation.
+Requires authentication. Returns template rows with `document_type`,
+`master_doc_id`, active state and uploader metadata. Only Linkages can manage
+templates. `GET /templates/fields` returns the configured `FieldDefinition` rows.
+
+### `GET /templates/sharing`
+
+Linkages Admin only. Returns `{"service_account_email": "..."}`: the Google
+account a master Doc or Sheet must be shared with (as Editor) before it is
+added as a template. `null` when Google Drive is not configured.
 
 ### `POST /templates`
 
-Requires `linkages`. Uses multipart form data with `document_type` and a
-required `.docx` file up to 25 MB. Upload validation is returned in the
-response; a template must contain all required FieldDefinition placeholders
-before activation.
+Requires `linkages_admin`. Uses form data with `document_type` and
+`master_doc_id`, the id of the master Google Doc (a Google Sheet for Progress
+Report), shared with the service account as Editor. The API still accepts an
+optional reference `file`; the Templates page no longer offers it.
 
 ### `POST /templates/{template_id}/activate` and `/deactivate`
 
@@ -310,16 +398,22 @@ Supported query parameters:
 
 ```text
 search=<title/reference/partner text>
-stage=<stage>
 status=<status>
-agreement_type=<MoU|CRA|CA|Other>
+partnership_category=<controlled partner type>
+agreement_instrument=<MoU|CRA|CA|Other>
+partner_type=<controlled partner type>
+country_code=<ISO country code>
+region=<derived region>
 department=<department>
+partner_id=<partner id>
+expiry_from=<YYYY-MM-DD>
+expiry_to=<YYYY-MM-DD>
 ```
 
 Example:
 
 ```text
-GET /agreements?stage=legal_review&status=legal_stalled
+GET /agreements?status=legal_review&partner_type=University
 ```
 
 Returns `AgreementListOut[]`:
@@ -492,6 +586,23 @@ of the live Google Doc permissions and returns whether direct managed access
 is synchronized, whether inherited permissions are present, and any missing,
 stale, or incorrectly-roled managed users.
 
+### Background Google Doc setup
+
+`POST /agreements` (and the Director approving a renewal) returns at once with
+`drive_status: "pending"` and `template_copy_url: null`. The Doc is copied and
+shared in the background (`app/modules/agreements/drive_setup.py`), moving
+through `pending` → `creating_doc` → `sharing` → `ready`, or `failed` with a
+plain-language `drive_error`. Every agreement response carries `drive_status`
+and `drive_error`. Until the status is `ready`, every transition except
+`withdraw`/`close` returns `409`. Failed setups are retried automatically every
+30 seconds (up to 5 attempts); setups interrupted by a restart are resumed.
+
+### `POST /agreements/{agreement_id}/drive/retry`
+
+Retry a `failed` Doc setup now. Allowed for the agreement's Researcher and
+Linkages Admin (`403` otherwise); `409` unless `drive_status` is `failed`.
+Returns `AgreementDetailOut`.
+
 ### `POST /agreements/{agreement_id}/drive-access/reconcile`
 
 Requires Linkages access. Reconciles direct Google Drive permissions against
@@ -626,9 +737,15 @@ Returns chart-ready portfolio statistics:
   "by_type": [{"name": "MoU", "value": 4}],
   "by_risk": [{"name": "Orange", "value": 1}],
   "monthly_pipeline": [{"month": "Aug 2026", "count": 2}],
-  "recent_agreements": []
+  "recent_agreements": [],
+  "recently_executed": [{"id": 1, "title": "…", "partner": "…", "status": "fully_executed", "department": "…", "agreement_instrument": "MoU", "end_date": "2027-12-23", "executed_on": "2026-12-23"}],
+  "ending_soon": [{"id": 2, "title": "…", "partner": "…", "status": "fully_executed", "department": "…", "agreement_instrument": "CRA", "end_date": "2027-03-01", "days_left": 68}]
 }
 ```
+
+`recently_executed` lists the six latest fully executed agreements;
+`ending_soon` lists in-force agreements ending within 180 days (both scoped to
+the caller's visible agreements).
 
 There is currently **no** `GET /dashboard` route. A frontend calling that path
 will receive `404 Not Found`. The frontend must call `/dashboard/workspace`
@@ -820,3 +937,59 @@ Use these backend names exactly:
 When the frontend needs a route or response shape that is not listed as
 implemented above, it should not silently fall back to mock data in production.
 The API contract should be updated jointly and tested against `/docs`.
+
+## Returning an agreement to the Researcher
+
+`POST /agreements/{id}/transition` with `return_to_researcher` requires a
+`comment`, which the Researcher receives. `partner_input_required: true` also
+gives the drafting contact edit access to the Google Doc until it is
+resubmitted. Researchers may `PATCH` `title`, `department` (school),
+`term_months` and dates only in `draft_generated` and `returned_to_researcher`;
+in every other status they have read-only access to the Google Doc. Notes from
+internal hand-offs are returned as `null` to Researchers.
+
+## Stopping work that will not go ahead
+
+- `withdraw` (Researcher, own agreement): from `draft_generated`, `returned_to_researcher`, `linkages_admin_review`, `director_linkages_review` or `legal_review`, to `withdrawn`.
+- `close` (Linkages Admin from `draft_generated`, `returned_to_researcher` or `linkages_admin_review`; Director from `director_linkages_review`), to `closed`.
+- Both require `comment`, are final, keep the record and history, make the Google Doc read-only, and no longer count as existing work with the partner.
+- `POST /partners/clearance-requests/{id}/withdraw` with `{ comment? }`: the requesting Researcher withdraws a `requested`, `needs_information`, `director_review` or `approved` request (status `withdrawn`).
+- Researchers are notified when their agreement goes to Legal, is approved, and when signing starts.
+- `resubmit` requires `comment`: the Researcher says briefly what they changed.
+
+## Renewal decision and archiving
+
+- `POST /agreements/{id}/renewal-decision` with `{ action, comment? }`, open in the last six months of a `fully_executed` agreement and while it is `expired`:
+  - Researcher (own agreement): `request_renewal` or `no_renewal`, comment required.
+  - M&E: `remind` (no answer yet), `refer_to_director` (comment required).
+  - Director: `approve_renewal`, or `decline_renewal` (comment required).
+- Agreements return `renewal_state` (`renewal_requested`, `renewal_not_wanted`, `referred_to_director`, `renewal_approved`, `renewal_declined` or `null`) and `renewal_window_open`.
+- `archive` (M&E, from `expired`) is allowed only after `decline_renewal`. The old `renew` transition is removed.
+- `GET /agreements` and `GET /reports/agreements.csv` accept `researcher_id` and `financial_year` (the July to June year that starts in that year, by start date).
+- `GET /users/researchers` is open to M&E; `include_inactive=true` adds researchers who have left.
+
+### Renewal journey
+
+- `approve_renewal` starts the renewal on the same record: the term in force is saved in `terms`, `renewal_round` goes up by one, the Researcher and partner get a fresh copy of the Google Doc, and the agreement goes to `draft_generated`. From there it follows the usual path (Linkages, Director, Legal, signing).
+- While `renewal_round > 0` and the agreement is not yet signed, it is a renewal: the earlier term stays in force until `end_date`.
+- `POST /agreements/{id}/versions` keeps one signed copy per term (`term_number` on each version). Uploading the re-signed copy starts the new term the day after the current one ends, or today if it has already ended, and adds it to `terms`.
+- `withdraw` or `close` during a renewal stops only the renewal. The agreement returns to `fully_executed` (or `expired` if its end date has passed) with `renewal_state = renewal_declined`, so M&E archives it once it ends.
+- Agreement detail adds `terms: [{ number, start_date, end_date, signed_version_id }]`. Lists and the dashboard queue add `renewal_round`.
+
+## Quarterly progress reports and open tasks
+
+- Quarters follow the JKUAT financial year (Q1 July–September … Q4 April–June); `reporting_period` is `FY2026/27 Q1` style. A report is due 30 days after its quarter ends. Only quarters from `PROGRESS_REPORTS_FROM` (default 2026-07-01) are owed.
+- `GET /agreements/{id}/progress-schedule` → `[{ period, label, starts, ends, due_date, status, days_overdue }]`, status one of `submitted`, `overdue`, `due_soon` (within 14 days of the due date), `open`, `in_progress`.
+- `GET /progress-schedule/overdue` → overdue reports on the agreements the user can see, each with `agreement_id`, `title`, `partner_name`, `researcher_name`.
+- `POST /agreements/{id}/progress-submissions` now requires `reporting_period` to be one of the agreement's quarters (400 otherwise), and resolves that quarter's reminders.
+- The daily check (run hourly, once per day) sends the Researcher a `progress.due` task two weeks before the due date and a `progress.overdue` task after it; M&E gets `progress.overdue_watch` for information.
+- `GET /notifications?open_tasks=true` lists only unresolved action notifications (the dashboards' "Needs your attention" strip).
+
+## Agreement committee
+
+- Uploading the first signed copy (`POST /agreements/{id}/versions`) gives the Researcher an `agreement.committee_needed` open task. Nothing is blocked while it is open.
+- `PUT /agreements/{id}/committee` with `{ members: [{ name, email }] }` (1 to 50, no repeated emails) replaces the whole list, closes the task and returns `AgreementDetailOut`. Only the agreement's Researcher may call it, once the agreement is signed and until it is archived, withdrawn or closed (`409` otherwise). Members are not emailed and get no Drive access.
+- Agreement detail adds `committee_members: [{ id, name, email }]` and `can_edit_committee`.
+- Clearance requests accept and return `proposed_industry_domain`, required when a partner that is not in the registry yet is proposed as `Industry / Private Sector`.
+- An agreement's `partnership_category` uses the `partner_type` list. It is filled in from the partner when the agreement is created. Linkages Admin can correct it with `PATCH /agreements/{id}`; `submit_to_director` records who confirmed it.
+- `proposed_website` is free text (up to 500 characters). Linkages returns the request for information if it does not lead to the partner.

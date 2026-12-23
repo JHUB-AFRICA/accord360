@@ -16,7 +16,10 @@ import PartnerDetail from "./pages/PartnerDetail.jsx";
 import PartnerVerification from "./pages/PartnerVerification.jsx";
 import Partners from "./pages/Partners.jsx";
 import Reports from "./pages/Reports.jsx";
+import Researchers from "./pages/Researchers.jsx";
 import ResearcherHome from "./pages/ResearcherHome.jsx";
+import RelationshipExceptions from "./pages/RelationshipExceptions.jsx";
+import ClearanceRequests from "./pages/ClearanceRequests.jsx";
 import Templates from "./pages/Templates.jsx";
 import WorkflowQueue from "./pages/WorkflowQueue.jsx";
 import Layout from "./components/Layout.jsx";
@@ -26,11 +29,13 @@ import RoleHomeRedirect from "./components/RoleHomeRedirect.jsx";
 import RoleRoute from "./components/RoleRoute.jsx";
 import { NotificationProvider } from "./context/NotificationContext.jsx";
 import { ALL_ROLES, INTERNAL_ROLES } from "./lib/roles.js";
+import ExecutiveOverview from "./pages/ExecutiveOverview.jsx";
 
 
 const role = (roles, element) => <RoleRoute roles={roles}>{element}</RoleRoute>;
 const agreementCreators = ["researcher"];
-const reportRoles = ["linkages", "me"];
+const reportRoles = ["linkages_admin", "director_linkages", "me", "dvc_rpe"];
+const partnerViewers = ["linkages_admin", "director_linkages", "me", "dvc_rpe"];
 
 export default function App() {
   return (
@@ -52,21 +57,26 @@ export default function App() {
         <Route path="/access-denied" element={<AccountState type="access-denied" />} />
 
         <Route path="/researcher" element={role(["researcher"], <ResearcherHome />)} />
-        <Route path="/linkages" element={role(["linkages"], <Dashboard />)} />
+        <Route path="/linkages/admin" element={role(["linkages_admin"], <Dashboard />)} />
+        <Route path="/linkages/director" element={role(["director_linkages"], <Dashboard />)} />
         <Route path="/legal" element={role(["legal"], <Dashboard />)} />
-        <Route path="/legal/queue" element={role(["legal"], <WorkflowQueue mode="legal" />)} />
+        <Route path="/legal/queue" element={role(["legal"], <WorkflowQueue />)} />
         <Route path="/legal/:id" element={role(["legal"], <AgreementDetail defaultTab="corrections" />)} />
-        <Route path="/monitoring" element={role(["me", "linkages"], <Monitoring />)} />
+        <Route path="/executive" element={role(["dvc_rpe"], <ExecutiveOverview />)} />
+        <Route path="/monitoring" element={role(["me", "linkages_admin", "director_linkages"], <Monitoring />)} />
 
         <Route path="/agreements" element={role(INTERNAL_ROLES, <Agreements />)} />
         <Route path="/agreements/new" element={role(agreementCreators, <AgreementForm />)} />
         <Route path="/agreements/:id" element={role(INTERNAL_ROLES, <AgreementDetail />)} />
-        <Route path="/partners" element={role(["linkages"], <Partners />)} />
-        <Route path="/partners/:id" element={role(["linkages"], <PartnerDetail />)} />
-        <Route path="/partners/:id/verify" element={role(["linkages"], <PartnerVerification />)} />
+        <Route path="/relationship-exceptions" element={role(["researcher", "linkages_admin", "director_linkages"], <RelationshipExceptions />)} />
+        <Route path="/clearance-requests" element={role(["researcher", "linkages_admin", "director_linkages"], <ClearanceRequests />)} />
+        <Route path="/partners" element={role(partnerViewers, <Partners />)} />
+        <Route path="/partners/:id" element={role(partnerViewers, <PartnerDetail />)} />
+        <Route path="/researchers" element={role(["linkages_admin", "director_linkages", "me"], <Researchers />)} />
+        <Route path="/partners/:id/verify" element={role(["linkages_admin", "director_linkages"], <PartnerVerification />)} />
         <Route path="/notifications" element={role(ALL_ROLES, <Notifications />)} />
         <Route path="/reports" element={role(reportRoles, <Reports />)} />
-        <Route path="/templates" element={role(["linkages"], <Templates />)} />
+        <Route path="/templates" element={role(["linkages_admin", "director_linkages"], <Templates />)} />
         <Route path="/help" element={role(ALL_ROLES, <Help />)} />
       </Route>
 

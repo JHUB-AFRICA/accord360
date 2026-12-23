@@ -36,10 +36,12 @@ else:
     # needs them before any agreement can be created. Idempotent.
     try:
         from .db.session import SessionLocal
-        from .seed import disable_legacy_demo_users, seed_field_definitions
+        from .seed import disable_legacy_demo_users, seed_field_definitions, seed_partner_reference_data, seed_schools
 
         with SessionLocal() as _db:
             seed_field_definitions(_db)
+            seed_partner_reference_data(_db)
+            seed_schools(_db)
             retired = disable_legacy_demo_users(_db)
             _db.commit()
             if retired:
@@ -64,7 +66,31 @@ async def lifespan(_app: FastAPI):
                 logger.warning("object_storage_not_ready attempt=%s", attempt, exc_info=attempt == 10)
                 time.sleep(3)
     scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler.add_job(run_daily_expiry_check, "interval", days=1, id="daily-expiry-check", replace_existing=True)
+    # Checked hourly and once at start-up; the check records the day it ran,
+    # so expiry notices and progress reminders still go out once a day even
+    # when the app restarts often.
+    from datetime import datetime as _datetime, timezone as _timezone
+    scheduler.add_job(
+        run_daily_expiry_check, "interval", hours=1, id="daily-expiry-check", replace_existing=True,
+        max_instances=1, coalesce=True,
+        **({"next_run_time": _datetime.now(_timezone.utc)} if settings.environment != "test" else {}),
+    )
+    if settings.google_drive_enabled and settings.environment != "test" and settings.drive_access_sweep_minutes > 0:
+        from .modules.agreements.drive_sweep import run_drive_access_sweep
+
+        scheduler.add_job(
+            run_drive_access_sweep, "interval", minutes=settings.drive_access_sweep_minutes,
+            id="drive-access-sweep", replace_existing=True, max_instances=1, coalesce=True,
+        )
+        logger.info("drive_access_sweep_started every=%sm", settings.drive_access_sweep_minutes)
+    if settings.google_drive_enabled and settings.environment != "test":
+        from .modules.agreements.drive_setup import retry_due
+
+        # Starts Doc setups interrupted by a restart and retries failed ones.
+        scheduler.add_job(
+            retry_due, "interval", seconds=30, id="drive-setup-retry", replace_existing=True,
+            max_instances=1, coalesce=True, next_run_time=_datetime.now(_timezone.utc),
+        )
     scheduler.start()
     logger.info("daily_expiry_scheduler_started job_id=daily-expiry-check")
     try:

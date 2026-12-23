@@ -15,6 +15,10 @@ services:
 
   accord-backend:
     build: ./backend
+    # Keep the local Google Drive/Sheets credentials in backend/.env.  The
+    # explicit values below override only the container-specific settings.
+    env_file:
+      - ./backend/.env
     environment:
       APP_NAME: Accord 360
       ENVIRONMENT: development
@@ -30,8 +34,15 @@ services:
       # The root compose stack is used for demos; expose the role-based signup flow.
       ALLOW_DEMO_SIGNUP: "true"
       GOOGLE_DRIVE_ENABLED: "true"
+      # backend/.env holds a path on the host; inside the container the key is
+      # mounted here instead.
+      GOOGLE_SERVICE_ACCOUNT_JSON: /run/secrets/google-service-account.json
+    # The image's app user, plus the host owner's group so it can read the
+    # mounted key (chmod 640) without making it readable by anyone else.
+    user: "10001:${HOST_GID:-1000}"
     volumes:
       - accord360_uploads:/app/uploads
+      - ${GOOGLE_SERVICE_ACCOUNT_FILE:-~/.secrets/accord360-sa.json}:/run/secrets/google-service-account.json:ro
     depends_on:
       database:
         condition: service_healthy

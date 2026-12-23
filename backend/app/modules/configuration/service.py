@@ -49,6 +49,18 @@ def list_reference_data(db: Session, category: str | None = None) -> list[Refere
     return db.scalars(statement).all()
 
 
+def list_schools(db: Session) -> list[str]:
+    return [item.label for item in list_reference_data(db, "school")]
+
+
+def require_school(db: Session, school: str) -> str:
+    """Return the official name, or reject text that is not a listed school."""
+    name = school.strip()
+    if name not in list_schools(db):
+        raise ValueError("Choose a college from the approved list")
+    return name
+
+
 def create_reference_data(db: Session, payload: ReferenceDataCreate, actor, request) -> ReferenceData:
     if db.scalar(select(ReferenceData).where(ReferenceData.category == payload.category, ReferenceData.code == payload.code)):
         raise ValueError("Reference-data code already exists in this category")

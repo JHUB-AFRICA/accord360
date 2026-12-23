@@ -29,7 +29,10 @@ def run_drive_access_sweep(db: Session | None = None) -> dict[str, int | bool]:
     session = db or SessionLocal()
     checked = changed = failed = 0
     try:
-        ids = session.scalars(select(Agreement.id).where(Agreement.template_copy_doc_id.is_not(None))).all()
+        # Docs still being prepared belong to drive_setup.py, not the sweep.
+        ids = session.scalars(select(Agreement.id).where(
+            Agreement.template_copy_doc_id.is_not(None), Agreement.drive_status == "ready",
+        )).all()
         for agreement_id in ids:
             try:
                 # Same row lock as transition_agreement, so the sweep never
@@ -41,9 +44,12 @@ def run_drive_access_sweep(db: Session | None = None) -> dict[str, int | bool]:
                 result = reconcile_drive_access(session, agreement, notify=True)
                 session.commit()
                 checked += 1
-                if result["removed"]:
+                if result["removed"] or result["upgraded"]:
                     changed += 1
-                    logger.warning("drive_sweep_revoked agreement=%s removed=%s", agreement_id, result["removed"])
+                    logger.warning(
+                        "drive_sweep_corrected agreement=%s removed=%s role_reset=%s",
+                        agreement_id, result["removed"], result["upgraded"],
+                    )
             except Exception:
                 session.rollback()
                 failed += 1

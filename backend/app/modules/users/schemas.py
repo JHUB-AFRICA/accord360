@@ -6,8 +6,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
-# Exactly four roles per REBUILD_BRIEF.md Section 2.1.
-Role = Literal["researcher", "linkages", "legal", "me"]
+# Linkages is deliberately split into operational review and final office
+# approval.  The strings are persisted, so keep them explicit rather than
+# deriving permission from department names.
+Role = Literal["researcher", "linkages_admin", "director_linkages", "legal", "me", "dvc_rpe"]
 
 
 class ORMModel(BaseModel):

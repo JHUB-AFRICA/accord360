@@ -225,7 +225,7 @@ def test_expiry_check_notifies_once_and_expires_stored_dates():
         db.commit()
 
         result = run_daily_expiry_check(db, today=run_date)
-        assert result == {"ran": True, "approaching": 0, "expired": 1}
+        assert result == {"ran": True, "approaching": 0, "expired": 1, "progress_reminders": 0}
         assert db.get(Agreement, agreement.id).status == "expired"
         assert db.scalar(select(Notification).where(Notification.agreement_id == agreement.id, Notification.user_id == me.id))
         assert run_daily_expiry_check(db, today=run_date)["ran"] is False
